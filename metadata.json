@@ -1,0 +1,6 @@
+{
+  "name": "Bot_ brain",
+  "description": "Friendly AI Student Learning Companion with onboarding, student dashboard, adaptive Gemini AI tutor, private study materials, and learning history.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

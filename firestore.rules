@@ -1,0 +1,320 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidDateKey(val) {
+      return val is string && (val == '' || (val.size() == 10 && val.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')));
+    }
+
+    function isValidSubjectList(items) {
+      return items is list
+        && items.size() <= 10
+        && (items.size() == 0 || (items[0] is string && items[0].size() >= 1 && items[0].size() <= 40));
+    }
+
+    function isValidCookieConsent(consent) {
+      return consent is map
+        && consent.keys().hasAll(['essential', 'analytics', 'preferences', 'updatedAt'])
+        && consent.keys().hasOnly(['essential', 'analytics', 'preferences', 'updatedAt'])
+        && consent.essential == true
+        && consent.analytics is bool
+        && consent.preferences is bool
+        && consent.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'age', 'classLevel', 'learningStyle',
+          'preferredSubjects', 'onboardingComplete', 'privacyAccepted',
+          'cookieConsent', 'totalXp', 'coins', 'streakDays', 'longestStreak',
+          'lastActiveDate', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'age', 'classLevel', 'learningStyle',
+          'preferredSubjects', 'onboardingComplete', 'privacyAccepted',
+          'cookieConsent', 'totalXp', 'coins', 'streakDays', 'longestStreak',
+          'lastActiveDate', 'createdAt', 'updatedAt'
+        ])
+        && data.uid is string && data.uid == userId && isValidId(data.uid)
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
+        && data.age is int && data.age >= 5 && data.age <= 25
+        && data.classLevel is string && data.classLevel.size() >= 1 && data.classLevel.size() <= 40
+        && data.learningStyle is string && data.learningStyle in ['simple', 'step_by_step', 'visual', 'practice']
+        && isValidSubjectList(data.preferredSubjects)
+        && data.onboardingComplete is bool
+        && data.privacyAccepted is bool
+        && isValidCookieConsent(data.cookieConsent)
+        && data.totalXp is int && data.totalXp >= 0 && data.totalXp <= 10000000
+        && data.coins is int && data.coins >= 0 && data.coins <= 10000000
+        && data.streakDays is int && data.streakDays >= 0 && data.streakDays <= 3650
+        && data.longestStreak is int && data.longestStreak >= 0 && data.longestStreak <= 3650
+        && isValidDateKey(data.lastActiveDate)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'subject', 'topic', 'materialId',
+          'materialName', 'messageCount', 'lastMessagePreview',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'subject', 'topic', 'materialId',
+          'materialName', 'messageCount', 'lastMessagePreview',
+          'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 60
+        && data.topic is string && data.topic.size() <= 100
+        && data.materialId is string && data.materialId.size() <= 128
+        && data.materialName is string && data.materialName.size() <= 200
+        && data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 1000
+        && data.lastMessagePreview is string && data.lastMessagePreview.size() <= 240
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMessage(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'role', 'content', 'subject', 'materialName', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'role', 'content', 'subject', 'materialName', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.role is string && data.role in ['user', 'assistant']
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 16000
+        && data.subject is string && data.subject.size() <= 60
+        && data.materialName is string && data.materialName.size() <= 200
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMaterial(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'fileName', 'mimeType', 'sizeBytes', 'subject',
+          'storageExt', 'previewText', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'fileName', 'mimeType', 'sizeBytes', 'subject',
+          'storageExt', 'previewText', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 100
+        && data.sizeBytes is int && data.sizeBytes >= 1 && data.sizeBytes <= 10485760
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 60
+        && data.storageExt is string && data.storageExt.size() >= 1 && data.storageExt.size() <= 12
+        && data.previewText is string && data.previewText.size() <= 4000
+        && data.status is string && data.status in ['ready', 'error']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidActivity(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'type', 'title', 'subject', 'topic',
+          'dateKey', 'xpEarned', 'coinsEarned', 'referenceId', 'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'type', 'title', 'subject', 'topic',
+          'dateKey', 'xpEarned', 'coinsEarned', 'referenceId', 'createdAt'
+        ])
+        && data.ownerId is string && data.ownerId == userId && isValidId(data.ownerId)
+        && data.type is string && data.type in [
+          'tutor_question',
+          'material_upload',
+          'onboarding_complete',
+          'profile_update',
+          'visual_explore',
+          'practice_quiz',
+          'daily_challenge',
+          'topic_complete',
+          'weekly_goal'
+        ]
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 60
+        && data.topic is string && data.topic.size() <= 100
+        && data.dateKey is string && data.dateKey.size() == 10 && data.dateKey.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.xpEarned is int && data.xpEarned >= 0 && data.xpEarned <= 500
+        && data.coinsEarned is int && data.coinsEarned >= 0 && data.coinsEarned <= 200
+        && data.referenceId is string && data.referenceId.size() <= 128
+        && data.createdAt is timestamp;
+    }
+
+    // Private student profile — strictly owner-only; no list allowed.
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().totalXp == 0
+        && incoming().coins == 0
+        && incoming().streakDays == 0
+        && incoming().longestStreak == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Complete onboarding or update profile / cookie consent
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'age', 'classLevel', 'learningStyle',
+            'preferredSubjects', 'onboardingComplete', 'privacyAccepted',
+            'cookieConsent', 'updatedAt'
+          ])
+          ||
+          // Action 2: Record earned XP/coins/streak from a real learning action (bounded delta)
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'totalXp', 'coins', 'streakDays', 'longestStreak', 'lastActiveDate', 'updatedAt'
+            ])
+            && incoming().totalXp >= existing().totalXp
+            && incoming().totalXp <= existing().totalXp + 200
+            && incoming().coins >= existing().coins
+            && incoming().coins <= existing().coins + 100
+            && incoming().streakDays >= 0
+            && incoming().streakDays <= existing().streakDays + 1
+            && incoming().longestStreak >= existing().longestStreak
+            && incoming().longestStreak >= incoming().streakDays
+          )
+        );
+
+      allow delete: if isVerifiedOwner(userId) && isValidId(userId);
+
+      // AI Tutor Conversations
+      match /conversations/{conversationId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(conversationId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidConversation(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && isValidConversation(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'title', 'subject', 'topic', 'materialId', 'materialName',
+            'messageCount', 'lastMessagePreview', 'updatedAt'
+          ]);
+
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(conversationId);
+
+        // Conversation Messages
+        match /messages/{messageId} {
+          allow get: if isValidId(userId) && isValidId(conversationId) && isValidId(messageId)
+            && isOwner(userId)
+            && get(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId)).data.ownerId == request.auth.uid;
+          allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+          allow create: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && exists(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId))
+            && isValidMessage(incoming(), userId)
+            && incoming().createdAt == request.time;
+
+          allow update: if false;
+
+          allow delete: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId);
+        }
+      }
+
+      // Study Materials Metadata
+      match /materials/{materialId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(materialId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(materialId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidMaterial(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(materialId)
+          && isValidMaterial(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['subject', 'status', 'updatedAt']);
+
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(materialId);
+      }
+
+      // Learning Activity Events
+      match /activities/{activityId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(activityId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(activityId)
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isValidActivity(incoming(), userId)
+          && incoming().createdAt == request.time;
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(activityId);
+      }
+    }
+  }
+}
