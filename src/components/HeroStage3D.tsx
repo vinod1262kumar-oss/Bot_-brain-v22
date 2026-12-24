@@ -472,7 +472,24 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
 
   const triggerPreviewAnim = (anim: CharacterAnimState) => {
     setPreviewAnim(anim);
-    const dur = anim === 'attack_super' ? 0.85 : anim === 'attack_basic' ? 0.55 : anim === 'victory' ? 4.0 : 0;
+    const dur =
+      anim === 'superpower_2'
+        ? 1.18
+        : anim === 'superpower_1'
+          ? 1.05
+          : anim === 'attack_super'
+            ? 0.8
+            : anim === 'attack_basic'
+              ? 0.56
+              : anim === 'jump'
+                ? 0.68
+                : anim === 'hit'
+                  ? 0.38
+                  : anim === 'defeat'
+                    ? 1.1
+                    : anim === 'victory'
+                      ? 4.0
+                      : 0;
     heroRigRef.current?.setAnimState(anim, dur);
   };
 
@@ -573,13 +590,29 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
               </div>
               <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800 pt-2">
                 <span className="mr-1 text-[10px] font-bold uppercase text-slate-400">Pose:</span>
-                {([
-                  ['idle', 'Idle'],
-                  ['walk', 'Walk'],
-                  ['attack_basic', 'Attack'],
-                  ['attack_super', 'Superpower'],
-                  ['victory', 'Victory'],
-                ] as const).map(([anim, label]) => (
+                {(hero.id === 'bhima'
+                  ? ([
+                      ['idle', 'Idle'],
+                      ['walk', 'Walk (GLB)'],
+                      ['run', 'Run (GLB)'],
+                      ['jump', 'Jump'],
+                      ['attack_basic', 'Attack'],
+                      ['attack_super', 'Heavy Attack'],
+                      ['defend', 'Defend'],
+                      ['hit', 'Hit'],
+                      ['superpower_1', 'Super 1'],
+                      ['superpower_2', 'Super 2'],
+                      ['victory', 'Victory'],
+                      ['defeat', 'Defeat'],
+                    ] as const)
+                  : ([
+                      ['idle', 'Idle'],
+                      ['walk', 'Walk'],
+                      ['attack_basic', 'Attack'],
+                      ['attack_super', 'Superpower'],
+                      ['victory', 'Victory'],
+                    ] as const)
+                ).map(([anim, label]) => (
                   <button
                     key={anim}
                     type="button"

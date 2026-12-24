@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import {Suspense, lazy, useCallback, useEffect, useState, type ComponentType} from 'react';
+import {Suspense, lazy, useCallback, useEffect, useRef, useState, type ComponentType} from 'react';
 import {onAuthStateChanged, type User} from 'firebase/auth';
 import {
   addDoc,
@@ -185,6 +185,74 @@ const ROUTE_TITLES: Record<AppRoute, string> = {
   profile: 'Profile / Settings',
 };
 
+type FullscreenDocument = Document & {
+  webkitFullscreenEnabled?: boolean;
+  webkitFullscreenElement?: Element | null;
+  webkitExitFullscreen?: () => Promise<void> | void;
+};
+
+type FullscreenElement = HTMLElement & {
+  webkitRequestFullscreen?: () => Promise<void> | void;
+};
+
+type LockableScreenOrientation = ScreenOrientation & {
+  lock?: (orientation: 'landscape') => Promise<void>;
+  unlock?: () => void;
+};
+
+function getFullscreenElement(): Element | null {
+  if (typeof document === 'undefined') return null;
+  const doc = document as FullscreenDocument;
+  return doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+}
+
+function isFullscreenSupported(): boolean {
+  if (typeof document === 'undefined') return false;
+  const doc = document as FullscreenDocument;
+  const el = doc.documentElement as FullscreenElement | null;
+  const enabled = Boolean(doc.fullscreenEnabled || doc.webkitFullscreenEnabled);
+  const canRequest = Boolean(
+    el && (typeof el.requestFullscreen === 'function' || typeof el.webkitRequestFullscreen === 'function'),
+  );
+  return enabled && canRequest;
+}
+
+function requestDocFullscreen(): Promise<void> | null {
+  if (typeof document === 'undefined') return null;
+  const el = document.documentElement as FullscreenElement | null;
+  if (!el) return null;
+  try {
+    if (typeof el.requestFullscreen === 'function') {
+      return Promise.resolve(el.requestFullscreen());
+    }
+    if (typeof el.webkitRequestFullscreen === 'function') {
+      return Promise.resolve(el.webkitRequestFullscreen());
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function exitDocFullscreen(): void {
+  if (typeof document === 'undefined') return;
+  const doc = document as FullscreenDocument;
+  try {
+    if (typeof doc.exitFullscreen === 'function') {
+      void doc.exitFullscreen().catch(() => {});
+    } else if (typeof doc.webkitExitFullscreen === 'function') {
+      void Promise.resolve(doc.webkitExitFullscreen()).catch(() => {});
+    }
+  } catch {
+    // Ignore unsupported/rejected fullscreen exit
+  }
+}
+
+function getLockableOrientation(): LockableScreenOrientation | null {
+  if (typeof screen === 'undefined' || !screen.orientation) return null;
+  return screen.orientation as LockableScreenOrientation;
+}
+
 function BotBrainApp() {
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
@@ -220,6 +288,131 @@ function BotBrainApp() {
   const [evolutionHeroId, setEvolutionHeroId] = useState<string>('bhima');
   const [levelUpPayload, setLevelUpPayload] = useState<LevelUpPayload | null>(null);
   const [xpToast, setXpToast] = useState<XpToastData | null>(null);
+
+  // Fight Arena automatic fullscreen + landscape orientation tracking
+  const [arenaOrientationLocked, setArenaOrientationLocked] = useState(false);
+  const activeRouteRef = useRef<AppRoute>('dashboard');
+  const arenaOwnedFullscreenRef = useRef(false);
+  const arenaLockedOrientationRef = useRef(false);
+  const arenaFullscreenAttemptRef = useRef(0);
+
+  activeRouteRef.current = activeRoute;
+
+  const unlockArenaOrientation = useCallback(() => {
+    if (!arenaLockedOrientationRef.current) return;
+    arenaLockedOrientationRef.current = false;
+    setArenaOrientationLocked(false);
+    const orientation = getLockableOrientation();
+    if (orientation && typeof orientation.unlock === 'function') {
+      try {
+        orientation.unlock();
+      } catch {
+        // Ignore unsupported orientation unlock
+      }
+    }
+  }, []);
+
+  const exitArenaFullscreenAndLandscape = useCallback(() => {
+    arenaFullscreenAttemptRef.current += 1;
+    unlockArenaOrientation();
+    if (arenaOwnedFullscreenRef.current) {
+      arenaOwnedFullscreenRef.current = false;
+      if (getFullscreenElement() !== null) {
+        exitDocFullscreen();
+      }
+    }
+  }, [unlockArenaOrientation]);
+
+  const lockArenaOrientation = useCallback((attemptId: number) => {
+    const orientation = getLockableOrientation();
+    if (!orientation || typeof orientation.lock !== 'function') {
+      return;
+    }
+    try {
+      Promise.resolve(orientation.lock('landscape'))
+        .then(() => {
+          if (activeRouteRef.current !== 'arena' || arenaFullscreenAttemptRef.current !== attemptId) {
+            try {
+              orientation.unlock?.();
+            } catch {
+              // Ignore
+            }
+            return;
+          }
+          arenaLockedOrientationRef.current = true;
+          setArenaOrientationLocked(true);
+        })
+        .catch(() => {
+          // Orientation lock rejected/unsupported — scoped CSS fallback handles portrait screens
+        });
+    } catch {
+      // Orientation lock unsupported — scoped CSS fallback handles portrait screens
+    }
+  }, []);
+
+  const enterArenaFullscreenAndLandscape = useCallback(() => {
+    const attemptId = ++arenaFullscreenAttemptRef.current;
+
+    // Preserve any pre-existing fullscreen state; only lock orientation
+    if (getFullscreenElement() !== null) {
+      lockArenaOrientation(attemptId);
+      return;
+    }
+
+    if (!isFullscreenSupported()) {
+      return;
+    }
+
+    // Trigger fullscreen synchronously inside the user's Arena-entry tap gesture
+    const fsPromise = requestDocFullscreen();
+    if (!fsPromise) return;
+
+    fsPromise
+      .then(() => {
+        if (activeRouteRef.current !== 'arena' || arenaFullscreenAttemptRef.current !== attemptId) {
+          if (getFullscreenElement() !== null) {
+            exitDocFullscreen();
+          }
+          return;
+        }
+        arenaOwnedFullscreenRef.current = true;
+        lockArenaOrientation(attemptId);
+      })
+      .catch(() => {
+        // Fullscreen rejected/unsupported — scoped CSS fallback handles portrait screens
+      });
+  }, [lockArenaOrientation]);
+
+  // Keep ownership state synced if user manually exits fullscreen via system gesture/Esc
+  useEffect(() => {
+    const handleFullscreenChange = () => {
+      if (getFullscreenElement() === null) {
+        arenaOwnedFullscreenRef.current = false;
+        arenaLockedOrientationRef.current = false;
+        setArenaOrientationLocked(false);
+      }
+    };
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', handleFullscreenChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', handleFullscreenChange);
+      document.removeEventListener('webkitfullscreenchange', handleFullscreenChange);
+    };
+  }, []);
+
+  // Ensure every non-Arena route transition cleans up Arena-owned fullscreen/orientation
+  useEffect(() => {
+    if (activeRoute !== 'arena') {
+      exitArenaFullscreenAndLandscape();
+    }
+  }, [activeRoute, exitArenaFullscreenAndLandscape]);
+
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      exitArenaFullscreenAndLandscape();
+    };
+  }, [exitArenaFullscreenAndLandscape]);
 
   const showXpNotification = useCallback(
     (reward: {
@@ -303,11 +496,12 @@ function BotBrainApp() {
         setServerCoins(0);
         setLevelUpPayload(null);
         setXpToast(null);
+        exitArenaFullscreenAndLandscape();
         setActiveRoute('dashboard');
       }
     });
     return unsubscribe;
-  }, []);
+  }, [exitArenaFullscreenAndLandscape]);
 
   // Reliable visible-tab active study-time heartbeat (every 60s) for Function 7 Analytics
   useEffect(() => {
@@ -774,6 +968,13 @@ function BotBrainApp() {
   };
 
   const navigate = (route: AppRoute) => {
+    if (route === 'arena' && activeRouteRef.current !== 'arena') {
+      activeRouteRef.current = 'arena';
+      enterArenaFullscreenAndLandscape();
+    } else if (route !== 'arena' && activeRouteRef.current === 'arena') {
+      activeRouteRef.current = route;
+      exitArenaFullscreenAndLandscape();
+    }
     setActiveRoute(route);
     setMobileMenuOpen(false);
   };
@@ -1252,28 +1453,33 @@ function BotBrainApp() {
 
   if (activeRoute === 'arena') {
     return (
-      <ErrorBoundary
-        variant="cinematic"
-        resetKey={activeRoute}
-        title="Could not load 3D Fight Arena"
-        description="A module failed to load or hit a temporary issue. Retry or return to Dashboard."
-        onBack={() => navigate('dashboard')}
+      <div
+        className="arena-landscape-shell"
+        data-orientation-locked={arenaOrientationLocked ? 'true' : 'false'}
       >
-        <Suspense fallback={cinematicFallback}>
-          <ArenaPage
-            profile={profile}
-            materials={materials}
-            preferredSubjects={profile.preferredSubjects}
-            onBack={() => navigate('dashboard')}
-            onOpenCollection={() => navigate('characters')}
-            onOpenEvolution={() => navigate('evolution')}
-            onOpenRoyale={() => navigate('royale')}
-            onOpenShop={() => navigate('shop')}
-            onCoinsUpdated={handleCoinsUpdated}
-            onRefreshData={handleRefreshData}
-          />
-        </Suspense>
-      </ErrorBoundary>
+        <ErrorBoundary
+          variant="cinematic"
+          resetKey={activeRoute}
+          title="Could not load 3D Fight Arena"
+          description="A module failed to load or hit a temporary issue. Retry or return to Dashboard."
+          onBack={() => navigate('dashboard')}
+        >
+          <Suspense fallback={cinematicFallback}>
+            <ArenaPage
+              profile={profile}
+              materials={materials}
+              preferredSubjects={profile.preferredSubjects}
+              onBack={() => navigate('dashboard')}
+              onOpenCollection={() => navigate('characters')}
+              onOpenEvolution={() => navigate('evolution')}
+              onOpenRoyale={() => navigate('royale')}
+              onOpenShop={() => navigate('shop')}
+              onCoinsUpdated={handleCoinsUpdated}
+              onRefreshData={handleRefreshData}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      </div>
     );
   }
 

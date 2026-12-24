@@ -1800,6 +1800,95 @@ async function startServer() {
     });
   });
 
+  // Strictly allowlisted chunked GLB endpoint so large models (>32 MiB, e.g. bhima.glb)
+  // stream safely as plain HTTP 200 OK slices without relying on proxy Range forwarding.
+  const ALLOWED_HERO_GLB_PATHS: Record<string, string> = {
+    bhima: 'assets/characters/bhima.glb',
+    'shri-ram': 'assets/models/heroes/shri-ram.glb',
+    'shri-krishna': 'assets/models/heroes/shri-krishna.glb',
+    hanuman: 'assets/models/heroes/hanuman.glb',
+    lakshmana: 'assets/models/heroes/lakshmana.glb',
+    arjuna: 'assets/models/heroes/arjuna.glb',
+    karna: 'assets/models/heroes/karna.glb',
+    bhishma: 'assets/models/heroes/bhishma.glb',
+    ghatotkacha: 'assets/models/heroes/ghatotkacha.glb',
+    ravana: 'assets/models/heroes/ravana.glb',
+  };
+  const MAX_GLB_CHUNK_BYTES = 8 * 1024 * 1024;
+
+  app.get('/api/assets/glb-chunk/:heroId', (req: Request, res: Response) => {
+    const heroId = String(req.params.heroId || '').trim();
+    const relPath = Object.prototype.hasOwnProperty.call(ALLOWED_HERO_GLB_PATHS, heroId)
+      ? ALLOWED_HERO_GLB_PATHS[heroId]
+      : null;
+    if (!relPath) {
+      res.status(404).json({error: 'Unknown hero GLB asset.'});
+      return;
+    }
+
+    const candidates = [
+      path.resolve(process.cwd(), 'public', relPath),
+      path.resolve(process.cwd(), 'dist', relPath),
+    ];
+    const resolvedPath = candidates.find((p) => fs.existsSync(p));
+    if (!resolvedPath) {
+      res.status(404).json({error: 'Hero GLB file is not present on server.'});
+      return;
+    }
+
+    let totalSize = 0;
+    try {
+      const stat = fs.statSync(resolvedPath);
+      if (!stat.isFile() || stat.size <= 0) {
+        res.status(404).json({error: 'Hero GLB file is invalid.'});
+        return;
+      }
+      totalSize = stat.size;
+    } catch {
+      res.status(500).json({error: 'Could not read hero GLB metadata.'});
+      return;
+    }
+
+    const startRaw = Number.parseInt(String(req.query.start ?? '0'), 10);
+    if (!Number.isSafeInteger(startRaw) || startRaw < 0 || startRaw >= totalSize) {
+      res.status(400).json({error: 'Invalid chunk start offset.'});
+      return;
+    }
+
+    const defaultEnd = Math.min(totalSize - 1, startRaw + 4 * 1024 * 1024 - 1);
+    const endRaw =
+      req.query.end !== undefined ? Number.parseInt(String(req.query.end), 10) : defaultEnd;
+    if (!Number.isSafeInteger(endRaw) || endRaw < startRaw) {
+      res.status(400).json({error: 'Invalid chunk end offset.'});
+      return;
+    }
+
+    const clampedEnd = Math.min(totalSize - 1, endRaw);
+    const chunkLen = clampedEnd - startRaw + 1;
+    if (chunkLen > MAX_GLB_CHUNK_BYTES) {
+      res.status(400).json({error: `Chunk exceeds ${MAX_GLB_CHUNK_BYTES} bytes.`});
+      return;
+    }
+
+    res.status(200);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Length', String(chunkLen));
+    res.setHeader('X-Total-Size', String(totalSize));
+    res.setHeader('X-Chunk-Start', String(startRaw));
+    res.setHeader('X-Chunk-End', String(clampedEnd));
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+
+    const stream = fs.createReadStream(resolvedPath, {start: startRaw, end: clampedEnd});
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(500).json({error: 'Failed reading hero GLB chunk.'});
+      } else {
+        res.end();
+      }
+    });
+    stream.pipe(res);
+  });
+
   // Upload a private study document for the authenticated student
   app.post('/api/materials/upload', requireAuth, (req: AuthedRequest, res: Response) => {
     upload.single('file')(req, res, (multerErr: unknown) => {

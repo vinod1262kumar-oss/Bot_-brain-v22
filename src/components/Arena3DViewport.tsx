@@ -189,6 +189,11 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
     const heroFloorRingRef = useRef<THREE.Mesh | null>(null);
     const oppFloorRingRef = useRef<THREE.Mesh | null>(null);
     const vfxRef = useRef<ArenaVfxPoolHandle | null>(null);
+    const pendingHeroImpactRef = useRef<{
+      vfxKind: ArenaAbilitySlot['vfxKind'];
+      accentHex: string;
+      isSuperpower: boolean;
+    } | null>(null);
     const prevHeroKeyRef = useRef<string | null>(null);
     const prevOppIdRef = useRef<string | null>(null);
     const introReturnedRef = useRef(!matchId);
@@ -456,21 +461,42 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           const hRig = heroRigRef.current;
           const oRig = oppRigRef.current;
           if (!hRig) return;
-          const isSuper = anim === 'attack_super';
-          const dur = isSuper ? 0.78 : anim === 'attack_basic' ? 0.38 : 0.45;
+          const isSuperpower = anim === 'superpower_1' || anim === 'superpower_2';
+          const isSuper = anim === 'attack_super' || isSuperpower;
+          const dur =
+            anim === 'superpower_2'
+              ? 1.18
+              : anim === 'superpower_1'
+                ? 1.05
+                : anim === 'attack_super'
+                  ? 0.8
+                  : anim === 'attack_basic'
+                    ? 0.56
+                    : 0.45;
           hRig.setAnimState(anim, dur);
-          if (vfxKind && oRig && vfxRef.current) {
-            vfxRef.current.spawnEffect(hRig.root.position, oRig.root.position, vfxKind, accentHex, {
-              isSuper,
-              heroId: heroIdRef.current,
-            });
-          }
-          if (isSuper) {
-            envRef.current?.setAbilityCameraKick(0.85);
-            envRef.current?.triggerScreenShake(0.36);
-          } else if (anim === 'attack_basic') {
-            envRef.current?.setAbilityCameraKick(0.22);
-            envRef.current?.triggerScreenShake(0.14);
+
+          if (heroIdRef.current === 'bhima' && isSuperpower) {
+            // Defer shockwave & camera kick until the animation impact frame fires via onImpact
+            pendingHeroImpactRef.current = vfxKind
+              ? {vfxKind, accentHex: '#D97706', isSuperpower: true}
+              : null;
+          } else if (vfxKind && oRig && vfxRef.current) {
+            // Keep Bhima's normal attacks clean (no superpower flames)
+            if (heroIdRef.current === 'bhima' && !isSuperpower && vfxKind === 'flame') {
+              // Skip flame overlay on non-superpower moves
+            } else {
+              vfxRef.current.spawnEffect(hRig.root.position, oRig.root.position, vfxKind, accentHex, {
+                isSuper: isSuper && heroIdRef.current !== 'bhima',
+                heroId: heroIdRef.current,
+              });
+            }
+            if (isSuper) {
+              envRef.current?.setAbilityCameraKick(0.58);
+              envRef.current?.triggerScreenShake(0.26);
+            } else if (anim === 'attack_basic') {
+              envRef.current?.setAbilityCameraKick(0.2);
+              envRef.current?.triggerScreenShake(0.12);
+            }
           }
         },
         triggerOpponentAnim: (anim, vfxKind, accentHex = '#EF4444') => {
@@ -593,8 +619,12 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
       };
 
       if (matchStatus === 'victory' || matchStatus === 'defeat') {
+        const hState = hRig.getAnimState();
         const finishingAttack =
-          hRig.getAnimState() === 'attack_super' || oRig.getAnimState() === 'attack_basic';
+          hState === 'attack_super' ||
+          hState === 'superpower_1' ||
+          hState === 'superpower_2' ||
+          oRig.getAnimState() === 'attack_basic';
         if (finishingAttack) {
           const timer = window.setTimeout(applyEndPose, 650);
           return () => window.clearTimeout(timer);
@@ -1212,6 +1242,25 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           stage: heroStage,
           auraHex: heroAuraHex,
           castShadow: perf.shadowsEnabled,
+          onImpact: (state) => {
+            const pending = pendingHeroImpactRef.current;
+            const oRig = oppRigRef.current;
+            const hRig = heroRigRef.current;
+            if ((state === 'superpower_1' || state === 'superpower_2') && hRig && oRig) {
+              if (pending && vfxRef.current) {
+                vfxRef.current.spawnEffect(
+                  hRig.root.position,
+                  oRig.root.position,
+                  pending.vfxKind,
+                  pending.accentHex,
+                  {isSuper: true, heroId: heroIdRef.current},
+                );
+                pendingHeroImpactRef.current = null;
+              }
+              envRef.current?.setAbilityCameraKick(state === 'superpower_2' ? 0.92 : 0.85);
+              envRef.current?.triggerScreenShake(state === 'superpower_2' ? 0.42 : 0.36);
+            }
+          },
         });
         nextHero.setFirstPersonHidden(cameraPresetRef.current === 'firstPerson');
         nextHero.root.position.set(hx, hy, hz);

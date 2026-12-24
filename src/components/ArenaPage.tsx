@@ -260,18 +260,22 @@ export function ArenaPage({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
+  useEffect(() => {
+    const isOverlayOpen = Boolean(
+      (activeMatch && activeMatch.status === 'active' && immersiveBattle) ||
+        pendingSubjectPromptSlot ||
+        activeMatch?.pendingChallenge ||
+        challengeOutcome,
+    );
+    if (!isOverlayOpen) return;
+    const shell = document.querySelector<HTMLElement>('.arena-landscape-shell');
+    if (shell && shell.scrollTop !== 0) {
+      shell.scrollTop = 0;
+    }
+  }, [activeMatch, immersiveBattle, pendingSubjectPromptSlot, challengeOutcome]);
+
   const toggleFullscreenBattle = useCallback(() => {
-    setImmersiveBattle((prev) => {
-      const next = !prev;
-      if (typeof document !== 'undefined') {
-        if (next && document.documentElement.requestFullscreen) {
-          void document.documentElement.requestFullscreen().catch(() => {});
-        } else if (!next && document.fullscreenElement && document.exitFullscreen) {
-          void document.exitFullscreen().catch(() => {});
-        }
-      }
-      return next;
-    });
+    setImmersiveBattle((prev) => !prev);
   }, []);
 
   const showSuperToast = useCallback((title: string, detail: string) => {
@@ -606,10 +610,22 @@ export function ArenaPage({
       }
 
       const isSuper = slot.tier !== 'basic' && slot.tier !== 'advanced';
+      const playerAnim =
+        matchSnapshot.heroId === 'bhima'
+          ? slot.tier === 'basic'
+            ? 'attack_basic'
+            : slot.tier === 'advanced'
+              ? 'attack_super'
+              : slot.tier === 'rare'
+                ? 'superpower_1'
+                : 'superpower_2'
+          : isSuper
+            ? 'attack_super'
+            : 'attack_basic';
       viewportRef.current?.triggerPlayerAnim(
-        isSuper ? 'attack_super' : 'attack_basic',
+        playerAnim,
         slot.vfxKind,
-        isSuper ? '#F5C451' : '#38BDF8',
+        isSuper ? '#D97706' : '#38BDF8',
       );
       if (data.hit) {
         viewportRef.current?.triggerOpponentAnim('hit');
@@ -948,9 +964,26 @@ export function ArenaPage({
     const rect = base.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
-    const maxRadius = rect.width * 0.36;
+    const maxRadius = (base.offsetWidth || rect.width) * 0.36;
     let dx = clientX - cx;
     let dy = clientY - cy;
+    const shell = base.closest<HTMLElement>('.arena-landscape-shell');
+    if (shell) {
+      const tf = window.getComputedStyle(shell).transform;
+      if (tf && tf !== 'none') {
+        const m = tf.match(/^matrix\(([^)]+)\)$/);
+        if (m) {
+          const vals = m[1].split(',').map((v) => Number.parseFloat(v.trim()));
+          // 90deg clockwise rotation: matrix(0, 1, -1, 0, ...) -> localX = screenY, localY = -screenX
+          if (vals.length >= 4 && Math.abs(vals[1] - 1) < 0.05 && Math.abs(vals[2] + 1) < 0.05) {
+            const localX = dy;
+            const localY = -dx;
+            dx = localX;
+            dy = localY;
+          }
+        }
+      }
+    }
     const dist = Math.hypot(dx, dy);
     if (dist > maxRadius) {
       dx = (dx / dist) * maxRadius;
@@ -1178,10 +1211,15 @@ export function ArenaPage({
           <div className="space-y-4">
             {/* LIVE 3D COLISEUM ARENA STAGE */}
             <section
+              data-arena-immersive={
+                activeMatch && activeMatch.status === 'active' && immersiveBattle
+                  ? 'true'
+                  : 'false'
+              }
               className={cn(
                 'overflow-hidden bg-[#091229]',
                 activeMatch && activeMatch.status === 'active' && immersiveBattle
-                  ? 'fixed inset-0 z-50 flex h-[100dvh] w-screen flex-col rounded-none border-0'
+                  ? 'fixed inset-0 z-50 flex h-full w-full flex-col rounded-none border-0'
                   : 'relative rounded-2xl border border-amber-500/45',
               )}
             >
@@ -2566,8 +2604,11 @@ export function ArenaPage({
 
       {/* IN-MATCH SUBJECT SELECTION PROMPT (if a battle ever has no subject set) */}
       {pendingSubjectPromptSlot && activeMatch && !activeMatch.pendingChallenge ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#040915]/92 p-4">
-          <div className="w-full max-w-sm rounded-2xl border-2 border-amber-400 bg-[#0B152C] p-5 shadow-2xl">
+        <div
+          data-arena-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#040915]/92 p-3 sm:p-4"
+        >
+          <div className="my-auto max-h-full w-full max-w-sm overflow-y-auto rounded-2xl border-2 border-amber-400 bg-[#0B152C] p-4 shadow-2xl sm:p-5">
             <h3 className="text-base font-black uppercase tracking-wider text-amber-300">
               Select Battle Subject
             </h3>
@@ -2612,8 +2653,11 @@ export function ArenaPage({
 
       {/* ON-DEMAND SUPERPOWER CHALLENGE & EXPLANATION MODAL (Solid dark UI, never auto-interrupts) */}
       {activeMatch?.pendingChallenge || challengeOutcome ? (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#040915]/92 p-4">
-          <div className="w-full max-w-lg rounded-2xl border-2 border-amber-400 bg-[#0B152C] p-5 shadow-2xl">
+        <div
+          data-arena-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#040915]/92 p-3 sm:p-4"
+        >
+          <div className="my-auto max-h-full w-full max-w-lg overflow-y-auto rounded-2xl border-2 border-amber-400 bg-[#0B152C] p-4 shadow-2xl sm:p-5">
             {activeMatch?.pendingChallenge ? (
               <>
                 <div className="flex items-center justify-between gap-2">

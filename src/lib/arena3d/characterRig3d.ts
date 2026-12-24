@@ -6,8 +6,15 @@ import {
   hasEmbeddedWeaponNode,
   instantiateClonedGlbCharacter,
   preloadCharacterGlb,
+  type AnimSourceKind,
   type WeaponSocketConfig,
 } from './glbLoader';
+import {
+  BHIMA_PROCEDURAL_CLIP_SPECS,
+  buildProceduralMixamoClips,
+  createBhimaSuperpowerVfx,
+  type SuperpowerVfxHandle,
+} from './bhimaProceduralAnim';
 
 export type CharacterAnimState =
   | 'idle'
@@ -16,6 +23,8 @@ export type CharacterAnimState =
   | 'intro'
   | 'attack_basic'
   | 'attack_super'
+  | 'superpower_1'
+  | 'superpower_2'
   | 'jump'
   | 'defend'
   | 'hit'
@@ -333,6 +342,7 @@ export interface ArticulatedCharacterRig {
   headAnchor: THREE.Group;
   setAnimState: (state: CharacterAnimState, durationSec?: number) => void;
   getAnimState: () => CharacterAnimState;
+  getAnimationSources: () => Record<string, AnimSourceKind>;
   triggerJump: () => boolean;
   isJumping: () => boolean;
   setShieldActive: (active: boolean) => void;
@@ -348,6 +358,7 @@ export function buildArticulatedCharacter(
     stage?: 1 | 2 | 3;
     auraHex?: string | null;
     castShadow?: boolean;
+    onImpact?: (state: CharacterAnimState) => void;
   } = {},
 ): ArticulatedCharacterRig {
   const spec = HERO_APPEARANCES[characterId] || HERO_APPEARANCES['ai-vedic-automaton'];
@@ -405,10 +416,18 @@ export function buildArticulatedCharacter(
   let glbRoot: THREE.Group | null = null;
   let glbMixer: THREE.AnimationMixer | null = null;
   let glbActions: Record<string, THREE.AnimationAction> = {};
+  let glbAnimSources: Record<string, AnimSourceKind> = {};
+  let glbRightHandSocket: THREE.Object3D | null = null;
+  let superpowerVfx: SuperpowerVfxHandle | null = null;
   let currentGlbAction: THREE.AnimationAction | null = null;
   let glbBaseOffsetY = 0;
   let firstPersonHidden = false;
   let lastShieldRequested = false;
+  let impactFiredForState = false;
+  const onImpactCb = options.onImpact;
+
+  const isSuperpowerState = (s: CharacterAnimState): s is 'superpower_1' | 'superpower_2' =>
+    s === 'superpower_1' || s === 'superpower_2';
 
   const switchGlbAnimation = (state: CharacterAnimState, fadeSec = 0.16) => {
     const nextAction = glbActions[state] || (state !== 'idle' ? glbActions['idle'] : undefined);
@@ -430,8 +449,11 @@ export function buildArticulatedCharacter(
     socket: THREE.Group | null,
     specCfg: WeaponSocketConfig | undefined,
     modelRoot: THREE.Group,
+    suppressFallback = false,
   ) => {
-    if (!socket || !specCfg || hasEmbeddedWeaponNode(modelRoot, specCfg.kind)) return;
+    if (suppressFallback || !socket || !specCfg || hasEmbeddedWeaponNode(modelRoot, specCfg.kind)) {
+      return;
+    }
     if (specCfg.kind === 'gada') {
       const shaft = new THREE.Mesh(track(new THREE.CylinderGeometry(0.036, 0.03, 0.78, 8)), goldMat);
       shaft.position.y = 0.32;
@@ -488,11 +510,60 @@ export function buildArticulatedCharacter(
       glbRoot.scale.setScalar(glbCfg.scaleFactor / Math.max(0.1, spec.scaleFactor));
       glbMixer = inst.mixer;
       glbActions = inst.actions;
+      glbAnimSources = {...inst.animSources};
+      glbRightHandSocket = inst.sockets.rightHand;
       glbBaseOffsetY = glbRoot.position.y;
 
-      attachSocketWeaponIfMissing(inst.sockets.rightHand, glbCfg.weaponSockets?.rightHand, glbRoot);
-      attachSocketWeaponIfMissing(inst.sockets.leftHand, glbCfg.weaponSockets?.leftHand, glbRoot);
-      attachSocketWeaponIfMissing(inst.sockets.back, glbCfg.weaponSockets?.back, glbRoot);
+      attachSocketWeaponIfMissing(
+        inst.sockets.rightHand,
+        glbCfg.weaponSockets?.rightHand,
+        inst.modelRoot,
+        Boolean(glbCfg.suppressFallbackWeapon),
+      );
+      attachSocketWeaponIfMissing(
+        inst.sockets.leftHand,
+        glbCfg.weaponSockets?.leftHand,
+        inst.modelRoot,
+        Boolean(glbCfg.suppressFallbackWeapon),
+      );
+      attachSocketWeaponIfMissing(
+        inst.sockets.back,
+        glbCfg.weaponSockets?.back,
+        inst.modelRoot,
+        Boolean(glbCfg.suppressFallbackWeapon),
+      );
+
+      // Register temporary procedural Mixamo-bone clips on the SAME AnimationMixer
+      // for any animation states missing from the imported GLB (clearly tagged as procedural_temporary).
+      if (glbMixer && glbCfg.gadaRigidRepair) {
+        const importedKeys = new Set(Object.keys(glbActions));
+        const procClips = buildProceduralMixamoClips(inst.modelRoot, importedKeys);
+        for (const clip of procClips) {
+          const stateKey = clip.userData?.state as keyof typeof BHIMA_PROCEDURAL_CLIP_SPECS | undefined;
+          if (!stateKey) continue;
+          const procSpec = BHIMA_PROCEDURAL_CLIP_SPECS[stateKey];
+          const action = glbMixer.clipAction(clip);
+          if (procSpec.loop) {
+            action.setLoop(THREE.LoopRepeat, Infinity);
+            action.clampWhenFinished = false;
+          } else {
+            action.setLoop(THREE.LoopOnce, 1);
+            action.clampWhenFinished = true;
+          }
+          glbActions[stateKey] = action;
+          glbAnimSources[stateKey] = 'procedural_temporary';
+        }
+
+        // Attach strictly superpower-gated dark-golden flame VFX (hidden in all normal states)
+        const isLowMem =
+          typeof window !== 'undefined' &&
+          ((typeof navigator !== 'undefined' &&
+            'deviceMemory' in navigator &&
+            Number((navigator as {deviceMemory?: number}).deviceMemory) <= 4) ||
+            window.innerWidth < 768);
+        superpowerVfx = createBhimaSuperpowerVfx(isLowMem);
+        root.add(superpowerVfx.group);
+      }
 
       bodyJumpGroup.visible = false;
       glbRoot.visible = !firstPersonHidden;
@@ -501,7 +572,11 @@ export function buildArticulatedCharacter(
         headAnchor.position.copy(inst.headAnchor.position);
         glbRoot.add(headAnchor);
       }
-      switchGlbAnimation(animState);
+      switchGlbAnimation(animState, 0.1);
+      if (isSuperpowerState(animState) && superpowerVfx) {
+        const pSpec = BHIMA_PROCEDURAL_CLIP_SPECS[animState];
+        superpowerVfx.trigger(animState, pSpec.duration, pSpec.impactAtSec ?? pSpec.duration * 0.54);
+      }
     });
   }
 
@@ -928,14 +1003,16 @@ export function buildArticulatedCharacter(
     if (animState === 'defeat' && next !== 'idle' && next !== 'intro') return;
 
     const lockActive = stateElapsed < stateLockUntilSec;
-    if (
-      animState === 'attack_super' &&
-      lockActive &&
-      next !== 'attack_super' &&
-      next !== 'victory' &&
-      next !== 'defeat' &&
-      next !== 'intro'
-    ) {
+    const isHighPriorityActive =
+      animState === 'attack_super' || isSuperpowerState(animState);
+    const isNextHighPriority =
+      next === 'attack_super' ||
+      isSuperpowerState(next) ||
+      next === 'victory' ||
+      next === 'defeat' ||
+      next === 'intro';
+
+    if (isHighPriorityActive && lockActive && !isNextHighPriority) {
       return;
     }
     if (isLocomotionState(next) && lockActive) {
@@ -945,24 +1022,53 @@ export function buildArticulatedCharacter(
       return;
     }
 
+    // Determine natural one-shot duration from procedural spec if caller didn't override
+    const procSpec =
+      next in BHIMA_PROCEDURAL_CLIP_SPECS
+        ? BHIMA_PROCEDURAL_CLIP_SPECS[next as keyof typeof BHIMA_PROCEDURAL_CLIP_SPECS]
+        : undefined;
+    const effectiveDur =
+      durationSec > 0
+        ? durationSec
+        : procSpec && !procSpec.loop
+          ? procSpec.duration
+          : 0;
+
     animState = next;
     stateElapsed = 0;
-    stateLockUntilSec = durationSec > 0 ? durationSec : 0;
+    impactFiredForState = false;
+    stateLockUntilSec = effectiveDur;
     if (next === 'jump') {
       jumpElapsed = 0;
     }
-    switchGlbAnimation(next, next === 'attack_super' ? 0.14 : 0.16);
+
+    // Strict VFX gating: dark-golden superpower flames ONLY during superpower_1 / superpower_2
+    if (superpowerVfx) {
+      if (isSuperpowerState(next)) {
+        const spSpec = BHIMA_PROCEDURAL_CLIP_SPECS[next];
+        const spDur = effectiveDur > 0 ? effectiveDur : spSpec.duration;
+        const impactRatio = (spSpec.impactAtSec ?? spSpec.duration * 0.54) / spSpec.duration;
+        superpowerVfx.trigger(next, spDur, spDur * impactRatio);
+      } else {
+        superpowerVfx.stop();
+      }
+    }
+
+    const fadeSec =
+      next === 'attack_super' || isSuperpowerState(next) ? 0.12 : next === 'hit' ? 0.08 : 0.16;
+    switchGlbAnimation(next, fadeSec);
   };
 
   const triggerJump = () => {
     if (
       animState === 'defeat' ||
-      (animState === 'attack_super' && stateElapsed < stateLockUntilSec) ||
+      ((animState === 'attack_super' || isSuperpowerState(animState)) &&
+        stateElapsed < stateLockUntilSec) ||
       jumpElapsed >= 0
     ) {
       return false;
     }
-    setAnimState('jump', jumpDurationSec);
+    setAnimState('jump', glbActions['jump'] ? 0.68 : jumpDurationSec);
     return true;
   };
 
@@ -972,23 +1078,52 @@ export function buildArticulatedCharacter(
       glbMixer.update(safeDt);
     }
     stateElapsed += safeDt;
+
+    // Synchronized animation impact event callback (once per swing/superpower)
+    if (
+      !impactFiredForState &&
+      onImpactCb &&
+      (animState === 'attack_basic' ||
+        animState === 'attack_super' ||
+        isSuperpowerState(animState))
+    ) {
+      const spSpec = BHIMA_PROCEDURAL_CLIP_SPECS[animState];
+      const baseDur = spSpec.duration;
+      const ratio = (spSpec.impactAtSec ?? baseDur * 0.5) / baseDur;
+      const impactAt = (stateLockUntilSec > 0 ? stateLockUntilSec : baseDur) * ratio;
+      if (stateElapsed >= impactAt) {
+        impactFiredForState = true;
+        onImpactCb(animState);
+      }
+    }
+
     if (
       stateLockUntilSec > 0 &&
       stateElapsed >= stateLockUntilSec &&
       animState !== 'defeat' &&
       animState !== 'victory'
     ) {
+      const prevState = animState;
       animState = desiredLocomotion;
       stateLockUntilSec = 0;
       stateElapsed = 0;
+      impactFiredForState = false;
+      if (isSuperpowerState(prevState) && superpowerVfx) {
+        superpowerVfx.stop();
+      }
       switchGlbAnimation(desiredLocomotion, 0.18);
     }
 
-    // Jump vertical arc
+    if (superpowerVfx) {
+      superpowerVfx.update(safeDt, glbRightHandSocket);
+    }
+
+    // Jump vertical arc (skipped for GLB rigs that provide a full jump clip with hips arc)
     let jumpY = 0;
     if (jumpElapsed >= 0) {
       jumpElapsed += safeDt;
-      const jt = Math.min(1, jumpElapsed / jumpDurationSec);
+      const dur = glbActions['jump'] ? 0.68 : jumpDurationSec;
+      const jt = Math.min(1, jumpElapsed / dur);
       jumpY = Math.sin(jt * Math.PI) * 1.45;
       if (jt >= 1) {
         jumpElapsed = -1;
@@ -1003,7 +1138,8 @@ export function buildArticulatedCharacter(
     contactShadow.scale.setScalar(shadowScale);
 
     if (spinningChakra) {
-      const spinMult = animState === 'attack_super' ? 19.0 : 7.5;
+      const spinMult =
+        animState === 'attack_super' || isSuperpowerState(animState) ? 19.0 : 7.5;
       spinningChakra.rotation.z = elapsedSec * spinMult;
     }
     if (auraRing) {
@@ -1074,7 +1210,7 @@ export function buildArticulatedCharacter(
       sRx = -1.75 * swing;
       eRx = -0.2;
       sLx = 0.4 * swing;
-    } else if (animState === 'attack_super') {
+    } else if (animState === 'attack_super' || isSuperpowerState(animState)) {
       const dur = stateLockUntilSec > 0 ? stateLockUntilSec : 0.78;
       const p = Math.min(1, stateElapsed / dur);
       if (spec.weaponKind === 'bow') {
@@ -1194,12 +1330,21 @@ export function buildArticulatedCharacter(
 
   const dispose = () => {
     disposed = true;
+    if (superpowerVfx) {
+      if (superpowerVfx.group.parent) {
+        superpowerVfx.group.parent.remove(superpowerVfx.group);
+      }
+      superpowerVfx.dispose();
+      superpowerVfx = null;
+    }
     if (glbRoot || glbMixer) {
       disposeClonedGlbInstance(glbMixer, glbRoot);
       glbMixer = null;
       glbRoot = null;
+      glbRightHandSocket = null;
       currentGlbAction = null;
       glbActions = {};
+      glbAnimSources = {};
     }
     disposables.forEach((d) => {
       try {
@@ -1214,6 +1359,7 @@ export function buildArticulatedCharacter(
     bodyJumpGroup.visible = !firstPersonHidden;
     if (stageHalo) stageHalo.visible = !firstPersonHidden;
     if (glbRoot) glbRoot.visible = !firstPersonHidden;
+    if (superpowerVfx && firstPersonHidden) superpowerVfx.stop();
     shieldDome.visible = lastShieldRequested && !firstPersonHidden;
   };
 
@@ -1222,6 +1368,7 @@ export function buildArticulatedCharacter(
     headAnchor,
     setAnimState,
     getAnimState: () => animState,
+    getAnimationSources: () => ({...glbAnimSources}),
     triggerJump,
     isJumping: () => jumpElapsed >= 0,
     setShieldActive: (active: boolean) => {
@@ -1232,7 +1379,7 @@ export function buildArticulatedCharacter(
       firstPersonHidden = hidden;
       applyFirstPersonVisibility();
     },
-    getEyeHeight: () => (1.88 * spec.scaleFactor) + bodyJumpGroup.position.y,
+    getEyeHeight: () => 1.88 * spec.scaleFactor + bodyJumpGroup.position.y,
     update,
     dispose,
   };

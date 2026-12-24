@@ -20,8 +20,13 @@ export interface CharacterGlbConfig {
   heroId: string;
   glbPath: string;
   scaleFactor: number;
-  rotationY: number; // Radian offset
+  rotationY: number; // Radian offset applied around character centerline
   positionOffset?: [number, number, number];
+  localCenterOffset?: [number, number, number]; // Applied before rotation & scale to center hips at X=0, Z=0
+  autoGround?: boolean; // Shifts model inside pivot so rest min.y sits flush at y = 0
+  suppressFallbackWeapon?: boolean; // Never attach primitive fallback weapon when weapon is baked into mesh
+  gadaRigidRepair?: boolean; // Non-destructive runtime re-weight of verified Bhima Gada vertices to mixamorig:RightHand
+  chunkedRangeFetch?: boolean; // Fetch via 8 MiB HTTP Range chunks to avoid 32 MiB proxy response limits
   secondaryBones?: string[];
   weaponSockets?: {
     rightHand?: WeaponSocketConfig;
@@ -35,6 +40,8 @@ export interface CharacterGlbConfig {
     intro?: string;
     attack_basic?: string;
     attack_super?: string;
+    superpower_1?: string;
+    superpower_2?: string;
     jump?: string;
     defend?: string;
     hit?: string;
@@ -50,6 +57,8 @@ const DEFAULT_CLIP_MAPPING: CharacterGlbConfig['clipMapping'] = {
   intro: 'intro',
   attack_basic: 'attack_basic',
   attack_super: 'attack_super',
+  superpower_1: 'superpower_1',
+  superpower_2: 'superpower_2',
   jump: 'jump',
   defend: 'defend',
   hit: 'hit',
@@ -57,10 +66,12 @@ const DEFAULT_CLIP_MAPPING: CharacterGlbConfig['clipMapping'] = {
   defeat: 'defeat',
 };
 
-const ONE_SHOT_STATES = new Set([
+export const ONE_SHOT_ANIM_STATES = new Set([
   'intro',
   'attack_basic',
   'attack_super',
+  'superpower_1',
+  'superpower_2',
   'jump',
   'hit',
   'defeat',
@@ -73,6 +84,8 @@ export const REQUIRED_ANIMATION_STATES = [
   'intro',
   'attack_basic',
   'attack_super',
+  'superpower_1',
+  'superpower_2',
   'jump',
   'defend',
   'hit',
@@ -80,9 +93,31 @@ export const REQUIRED_ANIMATION_STATES = [
   'defeat',
 ] as const;
 
-const RIGHT_HAND_BONES = ['Hand_R_Weapon', 'mixamorigRightHand', 'RightHand', 'Hand_R', 'hand_r'];
-const LEFT_HAND_BONES = ['Hand_L_Weapon', 'mixamorigLeftHand', 'LeftHand', 'Hand_L', 'hand_l'];
-const BACK_SOCKET_BONES = ['Back_Quiver', 'mixamorigSpine2', 'Spine2', 'Chest', 'Spine1', 'torso'];
+const RIGHT_HAND_BONES = [
+  'Hand_R_Weapon',
+  'mixamorig:RightHand',
+  'mixamorigRightHand',
+  'RightHand',
+  'Hand_R',
+  'hand_r',
+];
+const LEFT_HAND_BONES = [
+  'Hand_L_Weapon',
+  'mixamorig:LeftHand',
+  'mixamorigLeftHand',
+  'LeftHand',
+  'Hand_L',
+  'hand_l',
+];
+const BACK_SOCKET_BONES = [
+  'Back_Quiver',
+  'mixamorig:Spine2',
+  'mixamorigSpine2',
+  'Spine2',
+  'Chest',
+  'Spine1',
+  'torso',
+];
 
 export const CHARACTER_GLB_MANIFEST: Record<string, CharacterGlbConfig> = {
   'shri-ram': {
@@ -200,20 +235,29 @@ export const CHARACTER_GLB_MANIFEST: Record<string, CharacterGlbConfig> = {
   },
   bhima: {
     heroId: 'bhima',
-    glbPath: '/assets/models/heroes/bhima.glb',
-    scaleFactor: 1.12,
-    rotationY: 0,
-    secondaryBones: ['Hair', 'Dhoti'],
+    glbPath: '/assets/characters/bhima.glb',
+    scaleFactor: 2.02, // Raw GLB height is 0.9901m -> ~2.00m hero stature
+    rotationY: (55 * Math.PI) / 180, // Corrects raw -54.4° rest / -52.9° run / -59.8° walk yaw toward +Z
+    localCenterOffset: [-0.185, 0, 0.02], // Centers mixamorig:Hips (0.178..0.21, y, -0.02) over target ring
+    autoGround: true,
+    suppressFallbackWeapon: true, // Gada is baked inside output_unwrapped; never add duplicate primitive mace
+    gadaRigidRepair: true, // Non-destructive runtime rigid re-weight to mixamorig:RightHand
+    chunkedRangeFetch: true, // Original bhima.glb is 32.82 MiB (> 32 MiB HTTP/1.1 proxy cap)
+    secondaryBones: ['Bone_013', 'Bone_016', 'Bone_019', 'Bone_022', 'Bone_025'],
     weaponSockets: {
       rightHand: {
-        boneNames: RIGHT_HAND_BONES,
-        localPos: [0, 0.03, 0.05],
-        localRot: [Math.PI * 0.42, 0, 0],
-        scale: 1.08,
+        boneNames: ['mixamorig:RightHand'],
+        localPos: [0, 0.03, 0],
+        localRot: [0, 0, 0],
+        scale: 1.0,
         kind: 'gada',
       },
     },
-    clipMapping: {...DEFAULT_CLIP_MAPPING},
+    clipMapping: {
+      // Only genuinely imported clips present in public/assets/characters/bhima.glb
+      walk: 'Walking',
+      run: 'Running',
+    },
   },
   karna: {
     heroId: 'karna',
@@ -299,9 +343,20 @@ export const CHARACTER_GLB_MANIFEST: Record<string, CharacterGlbConfig> = {
   },
 };
 
+export interface GadaRepairResult {
+  applied: boolean;
+  reweightedCrossVerts: number;
+  reweightedSeamVerts: number;
+  totalReweightedVerts: number;
+  targetBoneName: string;
+  reason?: string;
+}
+
 export interface CachedGlbEntry {
   scene: THREE.Group;
   animations: THREE.AnimationClip[];
+  gadaRepair?: GadaRepairResult;
+  textureMaxDim?: number;
 }
 
 const glbCache = new Map<string, CachedGlbEntry>();
@@ -309,6 +364,7 @@ const glbLoadPromises = new Map<string, Promise<CachedGlbEntry | null>>();
 
 let sharedGlbfLoader: GLTFLoader | null = null;
 let sharedDracoLoader: DRACOLoader | null = null;
+let cachedMaxGlbTexSize: number | null = null;
 
 function getGlbLoader(): GLTFLoader {
   if (!sharedGlbfLoader) {
@@ -318,6 +374,549 @@ function getGlbLoader(): GLTFLoader {
     sharedGlbfLoader.setDRACOLoader(sharedDracoLoader);
   }
   return sharedGlbfLoader;
+}
+
+function getMobileTextureBudget(): {maxDim: number; anisotropy: number} {
+  if (cachedMaxGlbTexSize !== null) {
+    return {maxDim: cachedMaxGlbTexSize, anisotropy: cachedMaxGlbTexSize <= 1024 ? 2 : 4};
+  }
+  if (typeof window === 'undefined') {
+    cachedMaxGlbTexSize = 2048;
+    return {maxDim: 2048, anisotropy: 4};
+  }
+  const isCoarse =
+    typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+  const isNarrow = window.innerWidth < 768;
+  const isMobile = isCoarse || isNarrow;
+  const deviceMem =
+    typeof navigator !== 'undefined' && 'deviceMemory' in navigator
+      ? Number((navigator as {deviceMemory?: number}).deviceMemory)
+      : undefined;
+  const isLowMemMobile =
+    isMobile && (deviceMem === undefined || Number.isNaN(deviceMem) || deviceMem <= 4);
+
+  cachedMaxGlbTexSize = isLowMemMobile ? 1024 : 2048;
+  return {maxDim: cachedMaxGlbTexSize, anisotropy: isLowMemMobile ? 2 : 4};
+}
+
+/**
+ * Downscales oversized embedded GLB textures (e.g. 4096×4096 PNGs) once at cache-load time
+ * so low-memory Android devices stay at <=1024px and capable devices stay at <=2048px.
+ * Immediately disposes the oversized source texture to reclaim GPU memory.
+ */
+function downscaleGlbTextures(root: THREE.Group, maxDim: number, anisotropy: number): void {
+  if (typeof document === 'undefined') return;
+  const resizedMap = new Map<THREE.Texture, THREE.Texture>();
+  const oldTexturesToDispose = new Set<THREE.Texture>();
+  const texSlots = [
+    'map',
+    'roughnessMap',
+    'metalnessMap',
+    'normalMap',
+    'emissiveMap',
+    'aoMap',
+  ] as const;
+
+  const resizeTextureIfNeeded = (
+    tex: THREE.Texture,
+    isColorSlot: boolean,
+  ): THREE.Texture => {
+    const cached = resizedMap.get(tex);
+    if (cached) return cached;
+
+    tex.colorSpace = isColorSlot ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+    tex.anisotropy = Math.min(anisotropy, tex.anisotropy || anisotropy);
+
+    const img = tex.image as
+      | {width?: number; height?: number}
+      | HTMLImageElement
+      | HTMLCanvasElement
+      | ImageBitmap
+      | undefined;
+    const srcW = Number(img?.width ?? 0);
+    const srcH = Number(img?.height ?? 0);
+    if (!img || srcW <= 0 || srcH <= 0 || (srcW <= maxDim && srcH <= maxDim)) {
+      resizedMap.set(tex, tex);
+      return tex;
+    }
+
+    const scale = Math.min(maxDim / srcW, maxDim / srcH);
+    const dstW = Math.max(64, Math.round(srcW * scale));
+    const dstH = Math.max(64, Math.round(srcH * scale));
+
+    try {
+      const canvas = document.createElement('canvas');
+      canvas.width = dstW;
+      canvas.height = dstH;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resizedMap.set(tex, tex);
+        return tex;
+      }
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(img as CanvasImageSource, 0, 0, dstW, dstH);
+
+      const nextTex = new THREE.CanvasTexture(canvas);
+      nextTex.colorSpace = isColorSlot ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+      nextTex.flipY = tex.flipY;
+      nextTex.wrapS = tex.wrapS;
+      nextTex.wrapT = tex.wrapT;
+      nextTex.minFilter = tex.minFilter;
+      nextTex.magFilter = tex.magFilter;
+      nextTex.anisotropy = anisotropy;
+      nextTex.name = tex.name ? `${tex.name}_${dstW}` : `glb_tex_${dstW}`;
+      nextTex.needsUpdate = true;
+
+      resizedMap.set(tex, nextTex);
+      oldTexturesToDispose.add(tex);
+      return nextTex;
+    } catch {
+      resizedMap.set(tex, tex);
+      return tex;
+    }
+  };
+
+  root.traverse((child) => {
+    const mesh = child as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    const mats = Array.isArray(mesh.material)
+      ? (mesh.material as THREE.Material[])
+      : [mesh.material as THREE.Material];
+    mats.forEach((m) => {
+      const std = m as THREE.MeshStandardMaterial & Record<string, unknown>;
+      if (!std) return;
+      let changed = false;
+      for (const slot of texSlots) {
+        const tex = std[slot] as THREE.Texture | undefined;
+        if (tex && tex.isTexture) {
+          const isColorSlot = slot === 'map' || slot === 'emissiveMap';
+          const next = resizeTextureIfNeeded(tex, isColorSlot);
+          if (next !== tex) {
+            std[slot] = next;
+            changed = true;
+          }
+        }
+      }
+      if (changed) {
+        std.needsUpdate = true;
+      }
+    });
+  });
+
+  oldTexturesToDispose.forEach((t) => {
+    try {
+      t.dispose();
+    } catch {
+      // Ignore already disposed texture
+    }
+  });
+}
+
+/**
+ * Non-destructive runtime skin-weight repair for public/assets/characters/bhima.glb.
+ * Clones BufferGeometry in memory (leaving the .glb file on disk 100% untouched) and reassigns
+ * ONLY verified Gada vertices to rigid weight 1.0 on actual bone `mixamorig:RightHand`.
+ *
+ * Verified binary signature (inspected from public/assets/characters/bhima.glb):
+ * - 9,247 Gada head/shaft vertices carry weights exclusively on {Bone_014, Bone_015,
+ *   mixamorig:RightHandIndex1, mixamorig:RightHandIndex2} with wSkirt > 0.05 && wIdx > 0.05.
+ * - ~685 upper handle-seam vertices entering the right fist carry weights exclusively on
+ *   {mixamorig:RightHandIndex1, mixamorig:RightHandIndex2} inside the narrow grip corridor.
+ * - Never touches Bone_052, body, clothing, legs/feet, or any other hand finger bones.
+ */
+function repairBhimaGadaSkinWeights(root: THREE.Group): GadaRepairResult {
+  const TARGET_BONE = 'mixamorig:RightHand';
+  let targetMesh: THREE.SkinnedMesh | null = null;
+  root.traverse((obj) => {
+    if (!targetMesh && (obj as THREE.SkinnedMesh).isSkinnedMesh) {
+      targetMesh = obj as THREE.SkinnedMesh;
+    }
+  });
+
+  if (!targetMesh) {
+    return {
+      applied: false,
+      reweightedCrossVerts: 0,
+      reweightedSeamVerts: 0,
+      totalReweightedVerts: 0,
+      targetBoneName: TARGET_BONE,
+      reason: 'No SkinnedMesh found in GLB.',
+    };
+  }
+
+  const skinned = targetMesh as THREE.SkinnedMesh;
+  const bones = skinned.skeleton?.bones ?? [];
+  const findIdx = (name: string) => bones.findIndex((b) => b.name === name);
+
+  const rightHandIdx = findIdx(TARGET_BONE);
+  const bone014Idx = findIdx('Bone_014');
+  const bone015Idx = findIdx('Bone_015');
+  const rIdx1 = findIdx('mixamorig:RightHandIndex1');
+  const rIdx2 = findIdx('mixamorig:RightHandIndex2');
+
+  if (rightHandIdx < 0 || bone014Idx < 0 || bone015Idx < 0 || rIdx1 < 0 || rIdx2 < 0) {
+    return {
+      applied: false,
+      reweightedCrossVerts: 0,
+      reweightedSeamVerts: 0,
+      totalReweightedVerts: 0,
+      targetBoneName: TARGET_BONE,
+      reason: 'Expected Mixamo/Gada signature bones not found; refusing to re-weight.',
+    };
+  }
+
+  // Clone geometry once on the cached template so clones share the single repaired buffer
+  const geo = skinned.geometry.clone();
+  const posAttr = geo.getAttribute('position') as THREE.BufferAttribute | undefined;
+  const idxAttr = geo.getAttribute('skinIndex') as THREE.BufferAttribute | undefined;
+  const wtAttr = geo.getAttribute('skinWeight') as THREE.BufferAttribute | undefined;
+
+  if (!posAttr || !idxAttr || !wtAttr) {
+    geo.dispose();
+    return {
+      applied: false,
+      reweightedCrossVerts: 0,
+      reweightedSeamVerts: 0,
+      totalReweightedVerts: 0,
+      targetBoneName: TARGET_BONE,
+      reason: 'Missing position/skinIndex/skinWeight attributes.',
+    };
+  }
+
+  const count = posAttr.count;
+  const crossIndices: number[] = [];
+  const seamIndices: number[] = [];
+
+  // Pass 1: identify verified vertices WITHOUT mutating anything
+  for (let v = 0; v < count; v += 1) {
+    let wSkirt = 0;
+    let wIdx = 0;
+    let wOther = 0;
+    for (let k = 0; k < 4; k += 1) {
+      const bi =
+        k === 0
+          ? idxAttr.getX(v)
+          : k === 1
+            ? idxAttr.getY(v)
+            : k === 2
+              ? idxAttr.getZ(v)
+              : idxAttr.getW(v);
+      const w =
+        k === 0
+          ? wtAttr.getX(v)
+          : k === 1
+            ? wtAttr.getY(v)
+            : k === 2
+              ? wtAttr.getZ(v)
+              : wtAttr.getW(v);
+      if (w <= 1e-4) continue;
+      if (bi === bone014Idx || bi === bone015Idx) {
+        wSkirt += w;
+      } else if (bi === rIdx1 || bi === rIdx2) {
+        wIdx += w;
+      } else {
+        wOther += w;
+      }
+    }
+
+    // Must be exclusively weighted to the verified 4-bone Gada signature
+    if (wOther > 0.01 || wSkirt + wIdx < 0.99) continue;
+
+    const x = posAttr.getX(v);
+    const y = posAttr.getY(v);
+    const z = posAttr.getZ(v);
+
+    // Extra hard spatial safety fence: never touch foot/leg zone or torso/body zone
+    if (y < 0.1 || x > 0.032) continue;
+
+    if (wSkirt > 0.05 && wIdx > 0.05 && x < -0.015) {
+      crossIndices.push(v);
+    } else if (
+      wIdx >= 0.99 &&
+      x <= 0.028 &&
+      x >= -0.055 &&
+      y >= 0.39 &&
+      y <= 0.46 &&
+      z >= -0.14 &&
+      z <= -0.06
+    ) {
+      seamIndices.push(v);
+    }
+  }
+
+  // Safety gate: require expected Gada mass before committing mutation
+  if (crossIndices.length < 1000) {
+    geo.dispose();
+    return {
+      applied: false,
+      reweightedCrossVerts: crossIndices.length,
+      reweightedSeamVerts: seamIndices.length,
+      totalReweightedVerts: 0,
+      targetBoneName: TARGET_BONE,
+      reason: `Verified cross-weighted Gada vertex count (${crossIndices.length}) below safety threshold.`,
+    };
+  }
+
+  // Pass 2: assign rigid 1.0 weight to mixamorig:RightHand
+  const applyRigid = (v: number) => {
+    idxAttr.setXYZW(v, rightHandIdx, 0, 0, 0);
+    wtAttr.setXYZW(v, 1.0, 0.0, 0.0, 0.0);
+  };
+  for (let i = 0; i < crossIndices.length; i += 1) applyRigid(crossIndices[i]);
+  for (let i = 0; i < seamIndices.length; i += 1) applyRigid(seamIndices[i]);
+
+  idxAttr.needsUpdate = true;
+  wtAttr.needsUpdate = true;
+
+  const oldGeo = skinned.geometry;
+  skinned.geometry = geo;
+  oldGeo.dispose();
+
+  return {
+    applied: true,
+    reweightedCrossVerts: crossIndices.length,
+    reweightedSeamVerts: seamIndices.length,
+    totalReweightedVerts: crossIndices.length + seamIndices.length,
+    targetBoneName: TARGET_BONE,
+  };
+}
+
+const GLB_RANGE_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB chunks (safely below strict proxy limits)
+const GLB_RANGE_CONCURRENCY = 3;
+
+function parseContentRangeTotal(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const match = headerValue.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+  if (!match || match[3] === '*') return null;
+  const total = Number.parseInt(match[3], 10);
+  return Number.isFinite(total) && total > 0 ? total : null;
+}
+
+function isHtmlContentType(contentType: string): boolean {
+  return contentType.toLowerCase().includes('text/html');
+}
+
+async function fetchGlbViaApiChunks(
+  heroId: string,
+): Promise<
+  | {ok: true; buffer: ArrayBuffer}
+  | {ok: false; fallbackToRange: boolean; stage: string; detail: string}
+> {
+  const endpoint = `/api/assets/glb-chunk/${encodeURIComponent(heroId)}`;
+  const firstEnd = GLB_RANGE_CHUNK_BYTES - 1;
+  const firstRes = await fetch(`${endpoint}?start=0&end=${firstEnd}`);
+  if (firstRes.status === 404) {
+    return {
+      ok: false,
+      fallbackToRange: true,
+      stage: 'fetch (api chunk 0)',
+      detail: 'HTTP 404',
+    };
+  }
+  if (!firstRes.ok) {
+    return {
+      ok: false,
+      fallbackToRange: false,
+      stage: 'fetch (api chunk 0)',
+      detail: `HTTP ${firstRes.status} ${firstRes.statusText}`.trim(),
+    };
+  }
+
+  const firstType = firstRes.headers.get('content-type') || '';
+  if (isHtmlContentType(firstType)) {
+    return {
+      ok: false,
+      fallbackToRange: true,
+      stage: 'validate (api chunk 0)',
+      detail: `Received "${firstType}" instead of binary GLB chunk.`,
+    };
+  }
+
+  const totalHeader = firstRes.headers.get('x-total-size');
+  const totalSize = totalHeader ? Number.parseInt(totalHeader, 10) : NaN;
+  if (!Number.isSafeInteger(totalSize) || totalSize <= 0) {
+    return {
+      ok: false,
+      fallbackToRange: true,
+      stage: 'validate (api chunk 0)',
+      detail: `Missing valid X-Total-Size header (${totalHeader ?? 'none'}).`,
+    };
+  }
+
+  const firstChunk = new Uint8Array(await firstRes.arrayBuffer());
+  if (firstChunk.byteLength >= totalSize) {
+    return {
+      ok: true,
+      buffer: firstChunk.buffer.slice(firstChunk.byteOffset, firstChunk.byteOffset + totalSize),
+    };
+  }
+
+  const combined = new Uint8Array(totalSize);
+  combined.set(firstChunk, 0);
+
+  const pendingRanges: Array<{start: number; end: number}> = [];
+  for (let start = firstChunk.byteLength; start < totalSize; start += GLB_RANGE_CHUNK_BYTES) {
+    const end = Math.min(totalSize - 1, start + GLB_RANGE_CHUNK_BYTES - 1);
+    pendingRanges.push({start, end});
+  }
+
+  let cursor = 0;
+  const failureBox: {current: {stage: string; detail: string} | null} = {current: null};
+
+  const worker = async () => {
+    while (!failureBox.current) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= pendingRanges.length) return;
+      const {start, end} = pendingRanges[idx];
+      const expectedLen = end - start + 1;
+
+      const chunkRes = await fetch(`${endpoint}?start=${start}&end=${end}`);
+      if (!chunkRes.ok) {
+        failureBox.current = {
+          stage: `fetch (api chunk ${start}-${end})`,
+          detail: `HTTP ${chunkRes.status} ${chunkRes.statusText}`.trim(),
+        };
+        return;
+      }
+
+      const chunkType = chunkRes.headers.get('content-type') || '';
+      if (isHtmlContentType(chunkType)) {
+        failureBox.current = {
+          stage: `validate (api chunk ${start}-${end})`,
+          detail: `Received "${chunkType}" instead of binary GLB chunk.`,
+        };
+        return;
+      }
+
+      const chunkBytes = new Uint8Array(await chunkRes.arrayBuffer());
+      if (chunkBytes.byteLength !== expectedLen) {
+        failureBox.current = {
+          stage: `validate (api chunk ${start}-${end})`,
+          detail: `Expected ${expectedLen} bytes, received ${chunkBytes.byteLength}.`,
+        };
+        return;
+      }
+      combined.set(chunkBytes, start);
+    }
+  };
+
+  const workerCount = Math.min(GLB_RANGE_CONCURRENCY, pendingRanges.length);
+  await Promise.all(Array.from({length: workerCount}, () => worker()));
+
+  if (failureBox.current) {
+    return {
+      ok: false,
+      fallbackToRange: false,
+      stage: failureBox.current.stage,
+      detail: failureBox.current.detail,
+    };
+  }
+
+  return {ok: true, buffer: combined.buffer};
+}
+
+async function fetchGlbViaRanges(
+  url: string,
+): Promise<{ok: true; buffer: ArrayBuffer} | {ok: false; stage: string; detail: string}> {
+  const firstEnd = GLB_RANGE_CHUNK_BYTES - 1;
+  const firstRes = await fetch(url, {headers: {Range: `bytes=0-${firstEnd}`}});
+  if (!firstRes.ok) {
+    return {
+      ok: false,
+      stage: 'fetch (range chunk 0)',
+      detail: `HTTP ${firstRes.status} ${firstRes.statusText}`.trim(),
+    };
+  }
+
+  const firstType = firstRes.headers.get('content-type') || '';
+  if (isHtmlContentType(firstType)) {
+    return {
+      ok: false,
+      stage: 'validate',
+      detail: `Received "${firstType}" instead of binary GLB (asset missing or intercepted by SPA fallback).`,
+    };
+  }
+
+  // Server ignored Range header and sent the full payload in one 200 response
+  if (firstRes.status === 200) {
+    const buffer = await firstRes.arrayBuffer();
+    return {ok: true, buffer};
+  }
+
+  const totalSize = parseContentRangeTotal(firstRes.headers.get('content-range'));
+  const firstChunk = new Uint8Array(await firstRes.arrayBuffer());
+  if (!totalSize) {
+    return {
+      ok: false,
+      stage: 'validate (range)',
+      detail: `HTTP ${firstRes.status} missing valid Content-Range header (${firstRes.headers.get('content-range') ?? 'none'}).`,
+    };
+  }
+
+  if (firstChunk.byteLength >= totalSize) {
+    return {ok: true, buffer: firstChunk.buffer.slice(firstChunk.byteOffset, firstChunk.byteOffset + totalSize)};
+  }
+
+  const combined = new Uint8Array(totalSize);
+  combined.set(firstChunk, 0);
+
+  const pendingRanges: Array<{start: number; end: number}> = [];
+  for (let start = firstChunk.byteLength; start < totalSize; start += GLB_RANGE_CHUNK_BYTES) {
+    const end = Math.min(totalSize - 1, start + GLB_RANGE_CHUNK_BYTES - 1);
+    pendingRanges.push({start, end});
+  }
+
+  let cursor = 0;
+  const failureBox: {current: {stage: string; detail: string} | null} = {current: null};
+
+  const worker = async () => {
+    while (!failureBox.current) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= pendingRanges.length) return;
+      const {start, end} = pendingRanges[idx];
+      const expectedLen = end - start + 1;
+
+      const chunkRes = await fetch(url, {headers: {Range: `bytes=${start}-${end}`}});
+      if (!chunkRes.ok || chunkRes.status !== 206) {
+        failureBox.current = {
+          stage: `fetch (range ${start}-${end})`,
+          detail: `HTTP ${chunkRes.status} ${chunkRes.statusText}`.trim(),
+        };
+        return;
+      }
+
+      const chunkType = chunkRes.headers.get('content-type') || '';
+      if (isHtmlContentType(chunkType)) {
+        failureBox.current = {
+          stage: `validate (range ${start}-${end})`,
+          detail: `Received "${chunkType}" instead of binary GLB chunk.`,
+        };
+        return;
+      }
+
+      const chunkBytes = new Uint8Array(await chunkRes.arrayBuffer());
+      if (chunkBytes.byteLength !== expectedLen) {
+        failureBox.current = {
+          stage: `validate (range ${start}-${end})`,
+          detail: `Expected ${expectedLen} bytes, received ${chunkBytes.byteLength}.`,
+        };
+        return;
+      }
+      combined.set(chunkBytes, start);
+    }
+  };
+
+  const workerCount = Math.min(GLB_RANGE_CONCURRENCY, pendingRanges.length);
+  await Promise.all(Array.from({length: workerCount}, () => worker()));
+
+  if (failureBox.current) {
+    return {ok: false, stage: failureBox.current.stage, detail: failureBox.current.detail};
+  }
+
+  return {ok: true, buffer: combined.buffer};
 }
 
 export async function preloadCharacterGlb(heroId: string): Promise<CachedGlbEntry | null> {
@@ -332,41 +931,148 @@ export async function preloadCharacterGlb(heroId: string): Promise<CachedGlbEntr
   }
 
   const promise = new Promise<CachedGlbEntry | null>((resolve) => {
-    try {
-      const loader = getGlbLoader();
-      loader.load(
-        cfg.glbPath,
-        (gltf) => {
-          gltf.scene.traverse((child) => {
-            if ((child as THREE.Mesh).isMesh) {
-              const mats = Array.isArray((child as THREE.Mesh).material)
-                ? ((child as THREE.Mesh).material as THREE.Material[])
-                : [(child as THREE.Mesh).material as THREE.Material];
-              mats.forEach((m) => {
-                const std = m as THREE.MeshStandardMaterial;
-                if (std?.map) std.map.colorSpace = THREE.SRGBColorSpace;
-                if (std?.emissiveMap) std.emissiveMap.colorSpace = THREE.SRGBColorSpace;
-              });
-            }
-          });
-          const entry: CachedGlbEntry = {
-            scene: gltf.scene,
-            animations: gltf.animations || [],
-          };
-          glbCache.set(heroId, entry);
-          glbLoadPromises.delete(heroId);
-          resolve(entry);
-        },
-        undefined,
-        () => {
-          glbLoadPromises.delete(heroId);
-          resolve(null);
-        },
+    const fail = (stage: string, detail: unknown) => {
+      console.error(
+        `[GlbLoader] Failed to ${stage} GLB for hero "${heroId}" (${cfg.glbPath}):`,
+        detail,
       );
-    } catch {
       glbLoadPromises.delete(heroId);
       resolve(null);
-    }
+    };
+
+    const handleParsedGltf = (gltf: {scene: THREE.Group; animations?: THREE.AnimationClip[]}) => {
+      try {
+        const {maxDim, anisotropy} = getMobileTextureBudget();
+        downscaleGlbTextures(gltf.scene, maxDim, anisotropy);
+
+        let gadaRepair: GadaRepairResult | undefined;
+        if (cfg.gadaRigidRepair) {
+          gadaRepair = repairBhimaGadaSkinWeights(gltf.scene);
+          gltf.scene.userData.gadaRepair = gadaRepair;
+          if (!gadaRepair.applied) {
+            console.warn(
+              `[GlbLoader] Rigid Gada repair skipped for "${heroId}": ${gadaRepair.reason}`,
+            );
+          }
+        }
+
+        const entry: CachedGlbEntry = {
+          scene: gltf.scene,
+          animations: (gltf.animations || []).map((clip) => {
+            clip.userData = {...(clip.userData || {}), source: 'imported_glb'};
+            return clip;
+          }),
+          gadaRepair,
+          textureMaxDim: maxDim,
+        };
+        glbCache.set(heroId, entry);
+        glbLoadPromises.delete(heroId);
+        resolve(entry);
+      } catch (err) {
+        fail('post-process', err);
+      }
+    };
+
+    (async () => {
+      try {
+        if (typeof fetch !== 'function') {
+          const loader = getGlbLoader();
+          loader.load(
+            cfg.glbPath,
+            handleParsedGltf,
+            undefined,
+            (err) => fail('load/parse', err),
+          );
+          return;
+        }
+
+        let buffer: ArrayBuffer;
+        if (cfg.chunkedRangeFetch) {
+          const apiChunked = await fetchGlbViaApiChunks(heroId);
+          if (apiChunked.ok) {
+            buffer = apiChunked.buffer;
+          } else if (apiChunked.fallbackToRange) {
+            const ranged = await fetchGlbViaRanges(cfg.glbPath);
+            if (!ranged.ok) {
+              fail(ranged.stage, ranged.detail);
+              return;
+            }
+            buffer = ranged.buffer;
+          } else {
+            fail(apiChunked.stage, apiChunked.detail);
+            return;
+          }
+        } else {
+          const response = await fetch(cfg.glbPath);
+          if (response.status === 500 || response.status === 413) {
+            const apiChunked = await fetchGlbViaApiChunks(heroId);
+            if (apiChunked.ok) {
+              buffer = apiChunked.buffer;
+            } else {
+              const ranged = await fetchGlbViaRanges(cfg.glbPath);
+              if (!ranged.ok) {
+                fail(ranged.stage, ranged.detail);
+                return;
+              }
+              buffer = ranged.buffer;
+            }
+          } else {
+            if (!response.ok) {
+              fail('fetch', `HTTP ${response.status} ${response.statusText}`.trim());
+              return;
+            }
+
+            const contentType = response.headers.get('content-type') || '';
+            if (isHtmlContentType(contentType)) {
+              fail(
+                'validate',
+                `Received "${contentType}" instead of binary GLB (asset missing or intercepted by SPA fallback).`,
+              );
+              return;
+            }
+
+            buffer = await response.arrayBuffer();
+          }
+        }
+
+        if (buffer.byteLength < 12) {
+          fail('validate', `GLB buffer too short (${buffer.byteLength} bytes).`);
+          return;
+        }
+
+        const header = new DataView(buffer);
+        const magic = header.getUint32(0, true);
+        const version = header.getUint32(4, true);
+        const declaredLength = header.getUint32(8, true);
+
+        // 0x46546C67 === "glTF" in little-endian ASCII
+        if (magic !== 0x46546c67) {
+          fail(
+            'validate',
+            `Invalid GLB magic header (0x${magic.toString(16)}; expected 0x46546c67 "glTF").`,
+          );
+          return;
+        }
+        if (version !== 2) {
+          fail('validate', `Unsupported GLB version ${version} (expected 2).`);
+          return;
+        }
+        if (declaredLength > buffer.byteLength) {
+          fail(
+            'validate',
+            `Truncated GLB payload (${buffer.byteLength} bytes received, header declares ${declaredLength}).`,
+          );
+          return;
+        }
+
+        const lastSlash = cfg.glbPath.lastIndexOf('/');
+        const basePath = lastSlash >= 0 ? cfg.glbPath.slice(0, lastSlash + 1) : '';
+        const loader = getGlbLoader();
+        loader.parse(buffer, basePath, handleParsedGltf, (err) => fail('parse', err));
+      } catch (err) {
+        fail('load', err);
+      }
+    })();
   });
 
   glbLoadPromises.set(heroId, promise);
@@ -411,51 +1117,73 @@ export function hasEmbeddedWeaponNode(root: THREE.Object3D, kind: WeaponSocketCo
   return found;
 }
 
+export type AnimSourceKind = 'imported_glb' | 'procedural_temporary';
+
 export function instantiateClonedGlbCharacter(
   cached: CachedGlbEntry,
   cfg: CharacterGlbConfig,
   castShadow = false,
 ): {
   root: THREE.Group;
+  modelRoot: THREE.Group;
   headAnchor: THREE.Group;
   mixer: THREE.AnimationMixer | null;
   actions: Record<string, THREE.AnimationAction>;
+  animSources: Record<string, AnimSourceKind>;
   sockets: {
     rightHand: THREE.Group | null;
     leftHand: THREE.Group | null;
     back: THREE.Group | null;
   };
+  gadaRepair?: GadaRepairResult;
 } {
   const clonedScene = SkeletonUtils.clone(cached.scene) as THREE.Group;
-  clonedScene.scale.setScalar(cfg.scaleFactor);
-  clonedScene.rotation.y = cfg.rotationY;
-  if (cfg.positionOffset) {
-    clonedScene.position.set(...cfg.positionOffset);
+  if (cfg.localCenterOffset) {
+    clonedScene.position.set(...cfg.localCenterOffset);
   }
 
   clonedScene.traverse((child) => {
     if ((child as THREE.Mesh).isMesh) {
       child.castShadow = castShadow;
       child.receiveShadow = castShadow;
+      // Avoid premature frustum culling on animated skinned mesh whose weapon swings wide
+      if ((child as THREE.SkinnedMesh).isSkinnedMesh) {
+        child.frustumCulled = false;
+      }
     }
   });
 
-  // Compute safe headAnchor height from cloned model bounds
+  // Measure unscaled local bounds so feet sit flush at y=0 before rotating/scaling
   clonedScene.updateMatrixWorld(true);
-  const bounds = new THREE.Box3().setFromObject(clonedScene);
-  const headY =
-    Number.isFinite(bounds.max.y) && bounds.max.y > 0.5
-      ? Math.max(1.55, bounds.max.y / Math.max(0.5, cfg.scaleFactor) + 0.14)
-      : 1.95;
+  const localBounds = new THREE.Box3().setFromObject(clonedScene);
+  if (cfg.autoGround && Number.isFinite(localBounds.min.y)) {
+    clonedScene.position.y -= localBounds.min.y;
+  }
 
+  // Wrap in pivot group so rotationY & scaleFactor act around centerline and grounded feet
+  const pivot = new THREE.Group();
+  pivot.name = `botbrain_glb_pivot_${cfg.heroId}`;
+  pivot.scale.setScalar(cfg.scaleFactor);
+  pivot.rotation.y = cfg.rotationY;
+  if (cfg.positionOffset) {
+    pivot.position.set(...cfg.positionOffset);
+  }
+  pivot.add(clonedScene);
+
+  // Compute safe headAnchor height in pivot space (un-rotated Y matches world vertical)
+  const localHeight =
+    Number.isFinite(localBounds.max.y) && Number.isFinite(localBounds.min.y)
+      ? Math.max(0.85, localBounds.max.y - localBounds.min.y)
+      : 1.0;
   const headAnchor = new THREE.Group();
-  headAnchor.position.set(0, headY, 0);
-  clonedScene.add(headAnchor);
+  headAnchor.position.set(0, localHeight + 0.14, 0);
+  pivot.add(headAnchor);
 
   // Resolve bone-parented weapon attachment sockets when configured
   const attachSocket = (spec?: WeaponSocketConfig): THREE.Group | null => {
     if (!spec) return null;
-    const targetBone = findBoneOrNode(clonedScene, spec.boneNames) ?? clonedScene;
+    const targetBone = findBoneOrNode(clonedScene, spec.boneNames);
+    if (!targetBone) return null;
     const anchor = new THREE.Group();
     anchor.name = `botbrain_socket_${spec.kind}`;
     anchor.position.set(...spec.localPos);
@@ -471,17 +1199,17 @@ export function instantiateClonedGlbCharacter(
     back: attachSocket(cfg.weaponSockets?.back),
   };
 
-  let mixer: THREE.AnimationMixer | null = null;
+  const mixer = new THREE.AnimationMixer(clonedScene);
   const actions: Record<string, THREE.AnimationAction> = {};
+  const animSources: Record<string, AnimSourceKind> = {};
 
   if (cached.animations.length > 0) {
-    mixer = new THREE.AnimationMixer(clonedScene);
     for (const [stateKey, clipName] of Object.entries(cfg.clipMapping)) {
       if (!clipName) continue;
       const clip = THREE.AnimationClip.findByName(cached.animations, clipName);
       if (clip) {
         const action = mixer.clipAction(clip);
-        if (ONE_SHOT_STATES.has(stateKey)) {
+        if (ONE_SHOT_ANIM_STATES.has(stateKey)) {
           action.setLoop(THREE.LoopOnce, 1);
           action.clampWhenFinished = true;
         } else {
@@ -489,11 +1217,21 @@ export function instantiateClonedGlbCharacter(
           action.clampWhenFinished = false;
         }
         actions[stateKey] = action;
+        animSources[stateKey] = 'imported_glb';
       }
     }
   }
 
-  return {root: clonedScene, headAnchor, mixer, actions, sockets};
+  return {
+    root: pivot,
+    modelRoot: clonedScene,
+    headAnchor,
+    mixer,
+    actions,
+    animSources,
+    sockets,
+    gadaRepair: cached.gadaRepair,
+  };
 }
 
 export function disposeClonedGlbInstance(
