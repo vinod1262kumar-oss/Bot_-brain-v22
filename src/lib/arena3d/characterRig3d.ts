@@ -196,7 +196,7 @@ const HERO_APPEARANCES: Record<string, HeroAppearanceSpec> = {
     hairHex: '#1E293B',
     tilakStyle: 'warrior',
     weaponKind: 'construct',
-    scaleFactor: 1.02,
+    scaleFactor: 0.80,
   },
   'ai-tarka-sentinel': {
     skinHex: '#94A3B8',
@@ -504,7 +504,7 @@ export function buildArticulatedCharacter(
   const glbCfg = CHARACTER_GLB_MANIFEST[characterId];
   if (glbCfg) {
     preloadCharacterGlb(characterId).then((cached) => {
-      if (disposed || !cached || !root.parent) return;
+      if (disposed || !cached || !root.parent || glbRoot) return;
       const inst = instantiateClonedGlbCharacter(cached, glbCfg, castShadow);
       glbRoot = inst.root;
       glbRoot.scale.setScalar(glbCfg.scaleFactor / Math.max(0.1, spec.scaleFactor));
@@ -577,6 +577,8 @@ export function buildArticulatedCharacter(
         const pSpec = BHIMA_PROCEDURAL_CLIP_SPECS[animState];
         superpowerVfx.trigger(animState, pSpec.duration, pSpec.impactAtSec ?? pSpec.duration * 0.54);
       }
+    }).catch((err) => {
+      console.error(`[CharacterRig3D] Failed to attach GLB for hero "${characterId}":`, err);
     });
   }
 
@@ -1204,7 +1206,8 @@ export function buildArticulatedCharacter(
       sLz = 0.45;
       pY = 0.98 + Math.sin(p * Math.PI) * 0.12;
     } else if (animState === 'attack_basic') {
-      const swing = Math.sin(Math.min(1, stateElapsed / 0.36) * Math.PI);
+      const dur = stateLockUntilSec > 0 ? stateLockUntilSec : BHIMA_PROCEDURAL_CLIP_SPECS.attack_basic.duration;
+      const swing = Math.sin(Math.min(1, stateElapsed / dur) * Math.PI);
       torsoX = 0.28 * swing;
       torsoY = -0.55 * swing;
       sRx = -1.75 * swing;
@@ -1356,7 +1359,7 @@ export function buildArticulatedCharacter(
   };
 
   const applyFirstPersonVisibility = () => {
-    bodyJumpGroup.visible = !firstPersonHidden;
+    bodyJumpGroup.visible = !firstPersonHidden && !glbRoot;
     if (stageHalo) stageHalo.visible = !firstPersonHidden;
     if (glbRoot) glbRoot.visible = !firstPersonHidden;
     if (superpowerVfx && firstPersonHidden) superpowerVfx.stop();

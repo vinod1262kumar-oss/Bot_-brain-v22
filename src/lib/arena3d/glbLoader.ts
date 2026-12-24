@@ -246,7 +246,7 @@ export const CHARACTER_GLB_MANIFEST: Record<string, CharacterGlbConfig> = {
     secondaryBones: ['Bone_013', 'Bone_016', 'Bone_019', 'Bone_022', 'Bone_025'],
     weaponSockets: {
       rightHand: {
-        boneNames: ['mixamorig:RightHand'],
+        boneNames: ['mixamorig:RightHand', 'mixamorigRightHand'],
         localPos: [0, 0.03, 0],
         localRot: [0, 0, 0],
         scale: 1.0,
@@ -547,7 +547,12 @@ function repairBhimaGadaSkinWeights(root: THREE.Group): GadaRepairResult {
 
   const skinned = targetMesh as THREE.SkinnedMesh;
   const bones = skinned.skeleton?.bones ?? [];
-  const findIdx = (name: string) => bones.findIndex((b) => b.name === name);
+  const findIdx = (name: string) => {
+    const exact = bones.findIndex((b) => b.name === name);
+    if (exact >= 0) return exact;
+    const sanitized = name.replace(/:/g, '');
+    return bones.findIndex((b) => b.name === sanitized);
+  };
 
   const rightHandIdx = findIdx(TARGET_BONE);
   const bone014Idx = findIdx('Bone_014');

@@ -33,6 +33,7 @@ export interface Arena3DViewportHandle {
     anim: CharacterAnimState,
     vfxKind?: ArenaAbilitySlot['vfxKind'],
     accentHex?: string,
+    deferImpact?: boolean,
   ) => void;
   triggerOpponentAnim: (
     anim: CharacterAnimState,
@@ -41,15 +42,37 @@ export interface Arena3DViewportHandle {
   ) => void;
   triggerJump: () => void;
   triggerScreenShake: (strength?: number) => void;
+  showDamagePopup: (
+    target: 'hero' | 'opponent',
+    label: string,
+    tone?: 'damage' | 'super' | 'blocked' | 'miss' | 'cancel',
+  ) => void;
   setVirtualMove: (x: number, y: number) => void;
   setManualDefending: (active: boolean) => void;
   getDistance: () => number;
+  getPositions: () => {hx: number; hz: number; ox: number; oz: number; hRotY: number; oRotY: number};
   isPlayerDefending: () => boolean;
+  setRemoteOpponentState: (state: {
+    x: number;
+    z: number;
+    rotY?: number;
+    anim?: CharacterAnimState;
+    defending?: boolean;
+  }) => void;
+  setHeroPositionImmediate: (x: number, z: number) => void;
   enableMotionCamera: () => Promise<MotionCamStatus>;
   disableMotionCamera: () => void;
   recalibrateMotionCamera: () => void;
   resetChaseCamera: () => void;
   toggleBattlePerspective: () => 'chase' | 'firstPerson';
+}
+
+interface DamagePopupItem {
+  id: number;
+  target: 'hero' | 'opponent';
+  label: string;
+  tone: 'damage' | 'super' | 'blocked' | 'miss' | 'cancel';
+  createdAtMs: number;
 }
 
 interface Arena3DViewportProps {
@@ -63,14 +86,23 @@ interface Arena3DViewportProps {
   heroLevel?: number;
   opponentId: string;
   opponentName: string;
+  opponentStage?: 1 | 2 | 3;
   opponentHp: number;
   matchStatus: 'idle' | 'active' | 'victory' | 'defeat' | 'draw';
   paused: boolean;
   cameraPreset: ArenaCameraPreset;
   aiAttackIntervalMs?: number;
+  remoteOpponentMode?: boolean;
   onDistanceUpdate?: (distance: number, miniMap?: MiniMapNormalizedCoords) => void;
   onCameraPresetSync?: (preset: ArenaCameraPreset) => void;
   onAiAttackWindow?: (distance: number, playerDefending: boolean) => void;
+  onLocalMoveSample?: (sample: {
+    hx: number;
+    hz: number;
+    rotY: number;
+    anim: CharacterAnimState;
+    defending: boolean;
+  }) => void;
   onMotionStatusChange?: (status: MotionCamStatus) => void;
 }
 
@@ -114,14 +146,17 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
       maxHp,
       opponentId,
       opponentName,
+      opponentStage,
       opponentHp,
       matchStatus,
       paused,
       cameraPreset,
       aiAttackIntervalMs = 2800,
+      remoteOpponentMode = false,
       onDistanceUpdate,
       onCameraPresetSync,
       onAiAttackWindow,
+      onLocalMoveSample,
       onMotionStatusChange,
     },
     ref,
@@ -129,10 +164,15 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
     const mountRef = useRef<HTMLDivElement | null>(null);
     const heroLabelRef = useRef<HTMLDivElement | null>(null);
     const oppLabelRef = useRef<HTMLDivElement | null>(null);
+    const heroPopupRef = useRef<HTMLDivElement | null>(null);
+    const oppPopupRef = useRef<HTMLDivElement | null>(null);
 
     const [sceneReady, setSceneReady] = useState(false);
     const [webglFailed, setWebglFailed] = useState(false);
     const [contextVersion, setContextVersion] = useState(0);
+    const [popups, setPopups] = useState<DamagePopupItem[]>([]);
+    const popupSeqRef = useRef(1);
+    const popupTimerRef = useRef<number[]>([]);
 
     const matchStatusRef = useRef(matchStatus);
     const pausedRef = useRef(paused);
@@ -140,10 +180,20 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
     const cameraPresetRef = useRef(cameraPreset);
     const matchIdRef = useRef(matchId);
     const heroIdRef = useRef(heroId);
+    const remoteOppModeRef = useRef(remoteOpponentMode);
     const onDistanceRef = useRef(onDistanceUpdate);
     const onCameraSyncRef = useRef(onCameraPresetSync);
     const onAiWindowRef = useRef(onAiAttackWindow);
+    const onLocalMoveSampleRef = useRef(onLocalMoveSample);
     const onMotionStatusRef = useRef(onMotionStatusChange);
+    const remoteOppTargetRef = useRef<{
+      x: number;
+      z: number;
+      rotY: number;
+      anim: CharacterAnimState;
+      defending: boolean;
+      initialized: boolean;
+    }>({x: 2.7, z: -0.65, rotY: -Math.PI * 0.5, anim: 'idle', defending: false, initialized: false});
 
     useEffect(() => {
       matchStatusRef.current = matchStatus;
@@ -167,6 +217,9 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
       heroIdRef.current = heroId;
     }, [heroId]);
     useEffect(() => {
+      remoteOppModeRef.current = remoteOpponentMode;
+    }, [remoteOpponentMode]);
+    useEffect(() => {
       onDistanceRef.current = onDistanceUpdate;
     }, [onDistanceUpdate]);
     useEffect(() => {
@@ -176,8 +229,18 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
       onAiWindowRef.current = onAiAttackWindow;
     }, [onAiAttackWindow]);
     useEffect(() => {
+      onLocalMoveSampleRef.current = onLocalMoveSample;
+    }, [onLocalMoveSample]);
+    useEffect(() => {
       onMotionStatusRef.current = onMotionStatusChange;
     }, [onMotionStatusChange]);
+
+    useEffect(() => {
+      return () => {
+        popupTimerRef.current.forEach((id) => window.clearTimeout(id));
+        popupTimerRef.current = [];
+      };
+    }, []);
 
     const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
     const sceneRef = useRef<THREE.Scene | null>(null);
@@ -195,7 +258,7 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
       isSuperpower: boolean;
     } | null>(null);
     const prevHeroKeyRef = useRef<string | null>(null);
-    const prevOppIdRef = useRef<string | null>(null);
+    const prevOppKeyRef = useRef<string | null>(null);
     const introReturnedRef = useRef(!matchId);
     const introRemainingRef = useRef(matchId ? 1.35 : 0);
     const aiTimerMsRef = useRef(0);
@@ -457,7 +520,7 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           }
           gyroRef.current.needsBaseline = true;
         },
-        triggerPlayerAnim: (anim, vfxKind, accentHex = '#F59E0B') => {
+        triggerPlayerAnim: (anim, vfxKind, accentHex = '#F59E0B', deferImpact = true) => {
           const hRig = heroRigRef.current;
           const oRig = oppRigRef.current;
           if (!hRig) return;
@@ -475,27 +538,33 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
                     : 0.45;
           hRig.setAnimState(anim, dur);
 
-          if (heroIdRef.current === 'bhima' && isSuperpower) {
-            // Defer shockwave & camera kick until the animation impact frame fires via onImpact
+          const isAttack =
+            anim === 'attack_basic' || anim === 'attack_super' || isSuperpower;
+          if (isAttack && deferImpact) {
             pendingHeroImpactRef.current = vfxKind
-              ? {vfxKind, accentHex: '#D97706', isSuperpower: true}
+              ? {
+                  vfxKind: heroIdRef.current === 'bhima' && !isSuperpower && vfxKind === 'flame'
+                    ? 'slash'
+                    : vfxKind,
+                  accentHex: isSuperpower ? '#D97706' : accentHex,
+                  isSuperpower,
+                }
               : null;
           } else if (vfxKind && oRig && vfxRef.current) {
-            // Keep Bhima's normal attacks clean (no superpower flames)
-            if (heroIdRef.current === 'bhima' && !isSuperpower && vfxKind === 'flame') {
-              // Skip flame overlay on non-superpower moves
-            } else {
-              vfxRef.current.spawnEffect(hRig.root.position, oRig.root.position, vfxKind, accentHex, {
-                isSuper: isSuper && heroIdRef.current !== 'bhima',
-                heroId: heroIdRef.current,
-              });
-            }
+            const safeVfx =
+              heroIdRef.current === 'bhima' && !isSuperpower && vfxKind === 'flame'
+                ? 'slash'
+                : vfxKind;
+            vfxRef.current.spawnEffect(hRig.root.position, oRig.root.position, safeVfx, accentHex, {
+              isSuper: isSuper && heroIdRef.current !== 'bhima',
+              heroId: heroIdRef.current,
+            });
             if (isSuper) {
               envRef.current?.setAbilityCameraKick(0.58);
               envRef.current?.triggerScreenShake(0.26);
             } else if (anim === 'attack_basic') {
-              envRef.current?.setAbilityCameraKick(0.2);
-              envRef.current?.triggerScreenShake(0.12);
+              envRef.current?.setAbilityCameraKick(0.24);
+              envRef.current?.triggerScreenShake(0.14);
             }
           }
         },
@@ -503,8 +572,17 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           const hRig = heroRigRef.current;
           const oRig = oppRigRef.current;
           if (!oRig) return;
-          const isSuper = anim === 'attack_super';
-          const dur = isSuper ? 0.78 : anim === 'attack_basic' ? 0.38 : 0.45;
+          const isSuper = anim === 'attack_super' || anim === 'superpower_1' || anim === 'superpower_2';
+          const dur =
+            anim === 'superpower_2'
+              ? 1.18
+              : anim === 'superpower_1'
+                ? 1.05
+                : isSuper
+                  ? 0.78
+                  : anim === 'attack_basic'
+                    ? 0.56
+                    : 0.45;
           oRig.setAnimState(anim, dur);
           if (vfxKind && hRig && vfxRef.current) {
             vfxRef.current.spawnEffect(oRig.root.position, hRig.root.position, vfxKind, accentHex, {
@@ -516,7 +594,7 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           }
         },
         triggerJump: () => {
-          if (matchStatusRef.current === 'active' && !pausedRef.current) {
+          if (matchStatusRef.current === 'active' && !pausedRef.current && introReturnedRef.current) {
             if (heroRigRef.current?.triggerJump()) {
               envRef.current?.setAbilityCameraKick(0.34);
             }
@@ -524,6 +602,14 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
         },
         triggerScreenShake: (strength = 0.25) => {
           envRef.current?.triggerScreenShake(strength);
+        },
+        showDamagePopup: (target, label, tone = 'damage') => {
+          const id = popupSeqRef.current++;
+          setPopups((prev) => [...prev.slice(-4), {id, target, label, tone, createdAtMs: Date.now()}]);
+          const t = window.setTimeout(() => {
+            setPopups((prev) => prev.filter((p) => p.id !== id));
+          }, 950);
+          popupTimerRef.current.push(t);
         },
         setVirtualMove: (x, y) => {
           virtualMoveRef.current.x = Math.max(-1, Math.min(1, x));
@@ -533,7 +619,39 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           manualDefendRef.current = active;
         },
         getDistance: () => distanceRef.current,
+        getPositions: () => {
+          const h = heroRigRef.current?.root;
+          const o = oppRigRef.current?.root;
+          return {
+            hx: Number((h?.position.x ?? -2.7).toFixed(2)),
+            hz: Number((h?.position.z ?? 0.65).toFixed(2)),
+            ox: Number((o?.position.x ?? 2.7).toFixed(2)),
+            oz: Number((o?.position.z ?? -0.65).toFixed(2)),
+            hRotY: Number((h?.rotation.y ?? Math.PI * 0.5).toFixed(3)),
+            oRotY: Number((o?.rotation.y ?? -Math.PI * 0.5).toFixed(3)),
+          };
+        },
         isPlayerDefending: () => manualDefendRef.current || keyStateRef.current.guard,
+        setRemoteOpponentState: (state) => {
+          remoteOppTargetRef.current.x = state.x;
+          remoteOppTargetRef.current.z = state.z;
+          if (typeof state.rotY === 'number') {
+            remoteOppTargetRef.current.rotY = state.rotY;
+          }
+          if (state.anim) {
+            remoteOppTargetRef.current.anim = state.anim;
+          }
+          if (typeof state.defending === 'boolean') {
+            remoteOppTargetRef.current.defending = state.defending;
+          }
+          remoteOppTargetRef.current.initialized = true;
+        },
+        setHeroPositionImmediate: (x, z) => {
+          if (heroRigRef.current) {
+            heroRigRef.current.root.position.x = x;
+            heroRigRef.current.root.position.z = z;
+          }
+        },
         enableMotionCamera,
         disableMotionCamera,
         recalibrateMotionCamera,
@@ -829,16 +947,51 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
         renderer.compile(scene, camera);
       }
 
+      let resizeRafId = 0;
+      const resizeTimers: number[] = [];
+      let lastViewportW = width;
+      let lastViewportH = height;
+
+      const syncViewportSize = (rawHintW?: number, rawHintH?: number) => {
+        if (disposed || contextLost) return;
+        const measuredW = container.clientWidth || rawHintW || lastViewportW;
+        const measuredH = container.clientHeight || rawHintH || lastViewportH;
+        const w = Math.max(Math.round(measuredW), 240);
+        const h = Math.max(Math.round(measuredH), 180);
+        const pixelRatio = Math.min(window.devicePixelRatio || 1, perf.maxDpr);
+        if (w !== lastViewportW || h !== lastViewportH || renderer.getPixelRatio() !== pixelRatio) {
+          lastViewportW = w;
+          lastViewportH = h;
+          renderer.setPixelRatio(pixelRatio);
+          camera.aspect = w / h;
+          camera.updateProjectionMatrix();
+          renderer.setSize(w, h, false);
+        }
+      };
+
+      const scheduleViewportSync = () => {
+        syncViewportSize();
+        if (resizeRafId) window.cancelAnimationFrame(resizeRafId);
+        resizeRafId = window.requestAnimationFrame(() => {
+          resizeRafId = 0;
+          syncViewportSize();
+        });
+        // Follow-up sync for delayed Android fullscreen / orientation layout commits
+        const t1 = window.setTimeout(() => syncViewportSize(), 160);
+        const t2 = window.setTimeout(() => syncViewportSize(), 360);
+        resizeTimers.push(t1, t2);
+      };
+
       const resizeObserver = new ResizeObserver((entries) => {
         const entry = entries[0];
         if (!entry || contextLost) return;
-        const w = Math.max(Math.round(entry.contentRect.width), 280);
-        const h = Math.max(Math.round(entry.contentRect.height), 240);
-        camera.aspect = w / h;
-        camera.updateProjectionMatrix();
-        renderer.setSize(w, h, false);
+        syncViewportSize(entry.contentRect.width, entry.contentRect.height);
       });
       resizeObserver.observe(container);
+      window.addEventListener('resize', scheduleViewportSync);
+      window.addEventListener('orientationchange', scheduleViewportSync);
+      document.addEventListener('fullscreenchange', scheduleViewportSync);
+      document.addEventListener('webkitfullscreenchange', scheduleViewportSync);
 
       const camForward = new THREE.Vector3();
       const camRight = new THREE.Vector3();
@@ -917,7 +1070,8 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
             }
           }
 
-          const isBattleActive = matchStatusRef.current === 'active' && !pausedRef.current;
+          const isBattleActive =
+            matchStatusRef.current === 'active' && !pausedRef.current && introReturnedRef.current;
           let heroSpeedRatio = 0;
 
           if (isBattleActive) {
@@ -986,32 +1140,54 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
                 : 'idle';
             heroRig.setAnimState(nextLocomotion, 0);
 
-            // AI Guardian footwork & spacing
-            oppMoveVec.subVectors(heroRig.root.position, oppRig.root.position);
-            oppMoveVec.y = 0;
-            const distToHero = Math.max(0.01, oppMoveVec.length());
-            oppMoveVec.divideScalar(distToHero);
-            tangentVec.set(-oppMoveVec.z * aiStrafeDir, 0, oppMoveVec.x * aiStrafeDir);
+            if (remoteOppModeRef.current) {
+              // Real online PvP opponent driven strictly by server-broadcast positions & state
+              const target = remoteOppTargetRef.current;
+              if (target.initialized) {
+                oppRig.root.position.x = THREE.MathUtils.damp(oppRig.root.position.x, target.x, 12, dt);
+                oppRig.root.position.z = THREE.MathUtils.damp(oppRig.root.position.z, target.z, 12, dt);
+                oppRig.setShieldActive(target.defending);
+                const oppStateNow = oppRig.getAnimState();
+                const isBusyRemote =
+                  oppStateNow === 'attack_basic' ||
+                  oppStateNow === 'attack_super' ||
+                  oppStateNow === 'superpower_1' ||
+                  oppStateNow === 'superpower_2' ||
+                  oppStateNow === 'hit' ||
+                  oppStateNow === 'victory' ||
+                  oppStateNow === 'defeat';
+                if (!isBusyRemote) {
+                  oppRig.setAnimState(target.defending ? 'defend' : target.anim, 0);
+                }
+              }
+            } else {
+              // AI Guardian footwork & spacing
+              oppMoveVec.subVectors(heroRig.root.position, oppRig.root.position);
+              oppMoveVec.y = 0;
+              const distToHero = Math.max(0.01, oppMoveVec.length());
+              oppMoveVec.divideScalar(distToHero);
+              tangentVec.set(-oppMoveVec.z * aiStrafeDir, 0, oppMoveVec.x * aiStrafeDir);
 
-            const desiredDist = 2.45;
-            const oppState = oppRig.getAnimState();
-            const oppBusy =
-              oppState === 'attack_basic' ||
-              oppState === 'attack_super' ||
-              oppState === 'hit' ||
-              oppState === 'intro';
+              const desiredDist = 2.45;
+              const oppState = oppRig.getAnimState();
+              const oppBusy =
+                oppState === 'attack_basic' ||
+                oppState === 'attack_super' ||
+                oppState === 'hit' ||
+                oppState === 'intro';
 
-            if (!oppBusy) {
-              if (distToHero > desiredDist + 0.55) {
-                oppRig.root.position.addScaledVector(oppMoveVec, 2.75 * dt);
-                oppRig.root.position.addScaledVector(tangentVec, 0.85 * dt);
-                oppRig.setAnimState('walk', 0.2);
-              } else if (distToHero < 1.8) {
-                oppRig.root.position.addScaledVector(oppMoveVec, -1.6 * dt);
-                oppRig.setAnimState('walk', 0.2);
-              } else {
-                oppRig.root.position.addScaledVector(tangentVec, 1.35 * dt);
-                oppRig.setAnimState(Math.abs(Math.sin(elapsedSec * 1.4)) > 0.25 ? 'walk' : 'idle', 0.2);
+              if (!oppBusy) {
+                if (distToHero > desiredDist + 0.55) {
+                  oppRig.root.position.addScaledVector(oppMoveVec, 2.75 * dt);
+                  oppRig.root.position.addScaledVector(tangentVec, 0.85 * dt);
+                  oppRig.setAnimState('walk', 0.2);
+                } else if (distToHero < 1.8) {
+                  oppRig.root.position.addScaledVector(oppMoveVec, -1.6 * dt);
+                  oppRig.setAnimState('walk', 0.2);
+                } else {
+                  oppRig.root.position.addScaledVector(tangentVec, 1.35 * dt);
+                  oppRig.setAnimState(Math.abs(Math.sin(elapsedSec * 1.4)) > 0.25 ? 'walk' : 'idle', 0.2);
+                }
               }
             }
 
@@ -1048,22 +1224,31 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
             heroRig.root.rotation.y = angleToOpp;
             oppRig.root.rotation.y = angleToOpp + Math.PI;
 
-            aiTimerMsRef.current += dt * 1000;
-            if (aiTimerMsRef.current >= aiIntervalRef.current) {
-              aiTimerMsRef.current = 0;
-              aiStrafeDir = Math.random() > 0.45 ? 1 : -1;
-              if (sep <= 4.7) {
-                onAiWindowRef.current?.(Number(sep.toFixed(2)), isDefending);
+            if (!remoteOppModeRef.current) {
+              aiTimerMsRef.current += dt * 1000;
+              if (aiTimerMsRef.current >= aiIntervalRef.current) {
+                aiTimerMsRef.current = 0;
+                aiStrafeDir = Math.random() > 0.45 ? 1 : -1;
+                if (sep <= 4.7) {
+                  onAiWindowRef.current?.(Number(sep.toFixed(2)), isDefending);
+                }
               }
             }
 
-            if (nowMs - lastDistReportMs > 150) {
+            if (nowMs - lastDistReportMs > 110) {
               lastDistReportMs = nowMs;
               onDistanceRef.current?.(Number(sep.toFixed(2)), {
                 hx: Number((heroRig.root.position.x / maxArenaRadius).toFixed(3)),
                 hz: Number((heroRig.root.position.z / maxArenaRadius).toFixed(3)),
                 ox: Number((oppRig.root.position.x / maxArenaRadius).toFixed(3)),
                 oz: Number((oppRig.root.position.z / maxArenaRadius).toFixed(3)),
+              });
+              onLocalMoveSampleRef.current?.({
+                hx: Number(heroRig.root.position.x.toFixed(2)),
+                hz: Number(heroRig.root.position.z.toFixed(2)),
+                rotY: Number(heroRig.root.rotation.y.toFixed(3)),
+                anim: heroRig.getAnimState(),
+                defending: isDefending,
               });
             }
           } else {
@@ -1095,16 +1280,21 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
 
           renderer.render(scene, camera);
 
-          const cw = container.clientWidth || width;
-          const ch = container.clientHeight || height;
+          const cw = container.clientWidth || lastViewportW;
+          const ch = container.clientHeight || lastViewportH;
           if (isFpNow) {
             if (heroLabelRef.current && heroLabelRef.current.style.opacity !== '0') {
               heroLabelRef.current.style.opacity = '0';
             }
+            if (heroPopupRef.current && heroPopupRef.current.style.opacity !== '0') {
+              heroPopupRef.current.style.opacity = '0';
+            }
           } else {
             updateProjectedBadge(heroRig, heroLabelRef.current, cw, ch);
+            updateProjectedBadge(heroRig, heroPopupRef.current, cw, ch);
           }
           updateProjectedBadge(oppRig, oppLabelRef.current, cw, ch);
+          updateProjectedBadge(oppRig, oppPopupRef.current, cw, ch);
 
           if (!firstFrameDone) {
             firstFrameDone = true;
@@ -1173,6 +1363,15 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
         window.cancelAnimationFrame(rafId);
         cancelSoftDraw?.();
         document.removeEventListener('visibilitychange', onVisibilityChange);
+        window.removeEventListener('resize', scheduleViewportSync);
+        window.removeEventListener('orientationchange', scheduleViewportSync);
+        document.removeEventListener('fullscreenchange', scheduleViewportSync);
+        document.removeEventListener('webkitfullscreenchange', scheduleViewportSync);
+        if (resizeRafId) window.cancelAnimationFrame(resizeRafId);
+        while (resizeTimers.length > 0) {
+          const timerId = resizeTimers.pop();
+          if (timerId !== undefined) window.clearTimeout(timerId);
+        }
         resizeObserver.disconnect();
         controls.removeEventListener('start', onControlStart);
         renderer.domElement.removeEventListener('pointerdown', onCanvasPointerDown);
@@ -1212,7 +1411,7 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
         oppFloorRingRef.current = null;
         vfxRef.current = null;
         prevHeroKeyRef.current = null;
-        prevOppIdRef.current = null;
+        prevOppKeyRef.current = null;
       };
     }, [contextVersion]);
 
@@ -1246,19 +1445,30 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
             const pending = pendingHeroImpactRef.current;
             const oRig = oppRigRef.current;
             const hRig = heroRigRef.current;
-            if ((state === 'superpower_1' || state === 'superpower_2') && hRig && oRig) {
+            const isSuperpower = state === 'superpower_1' || state === 'superpower_2';
+            const isSuper = state === 'attack_super' || isSuperpower;
+            const isBasic = state === 'attack_basic';
+            if ((isBasic || isSuper) && hRig && oRig) {
               if (pending && vfxRef.current) {
                 vfxRef.current.spawnEffect(
                   hRig.root.position,
                   oRig.root.position,
                   pending.vfxKind,
                   pending.accentHex,
-                  {isSuper: true, heroId: heroIdRef.current},
+                  {isSuper: isSuperpower || (isSuper && heroIdRef.current !== 'bhima'), heroId: heroIdRef.current},
                 );
                 pendingHeroImpactRef.current = null;
               }
-              envRef.current?.setAbilityCameraKick(state === 'superpower_2' ? 0.92 : 0.85);
-              envRef.current?.triggerScreenShake(state === 'superpower_2' ? 0.42 : 0.36);
+              if (isSuperpower) {
+                envRef.current?.setAbilityCameraKick(state === 'superpower_2' ? 0.92 : 0.85);
+                envRef.current?.triggerScreenShake(state === 'superpower_2' ? 0.42 : 0.36);
+              } else if (state === 'attack_super') {
+                envRef.current?.setAbilityCameraKick(0.54);
+                envRef.current?.triggerScreenShake(0.24);
+              } else if (isBasic) {
+                envRef.current?.setAbilityCameraKick(heroIdRef.current === 'bhima' ? 0.32 : 0.22);
+                envRef.current?.triggerScreenShake(heroIdRef.current === 'bhima' ? 0.18 : 0.12);
+              }
             }
           },
         });
@@ -1271,7 +1481,10 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
         changed = true;
       }
 
-      if (prevOppIdRef.current !== opponentId || !oppRigRef.current) {
+      const resolvedOppStage: 1 | 2 | 3 =
+        opponentStage ?? (opponentId === 'ai-vedic-automaton' ? 1 : 2);
+      const oppKey = `${opponentId}:${resolvedOppStage}`;
+      if (prevOppKeyRef.current !== oppKey || !oppRigRef.current) {
         const prevPos = oppRigRef.current?.root.position;
         const prevRotY = oppRigRef.current?.root.rotation.y ?? -Math.PI * 0.5;
         const ox = prevPos ? prevPos.x : 2.7;
@@ -1283,7 +1496,7 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           oppRigRef.current.dispose();
         }
         const nextOpp = buildArticulatedCharacter(opponentId, {
-          stage: 2,
+          stage: resolvedOppStage,
           auraHex: '#EF4444',
           castShadow: perf.shadowsEnabled,
         });
@@ -1291,14 +1504,14 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
         nextOpp.root.rotation.y = prevRotY;
         scene.add(nextOpp.root);
         oppRigRef.current = nextOpp;
-        prevOppIdRef.current = opponentId;
+        prevOppKeyRef.current = oppKey;
         changed = true;
       }
 
       if (changed && !perf.isSoftwareGl) {
         renderer.compile(scene, camera);
       }
-    }, [heroId, heroStage, heroAuraHex, opponentId, contextVersion]);
+    }, [heroId, heroStage, heroAuraHex, opponentId, opponentStage, contextVersion]);
 
     // 3. Match start / reset transitions without rebuilding WebGL resources
     useEffect(() => {
@@ -1313,7 +1526,8 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
       oppRig.root.rotation.y = -Math.PI * 0.5;
       heroFloorRingRef.current?.position.set(-2.7, 0.025, 0.65);
       oppFloorRingRef.current?.position.set(2.7, 0.025, -0.65);
-      distanceRef.current = 5.6;
+      remoteOppTargetRef.current.initialized = false;
+      distanceRef.current = Math.hypot(2.7 - -2.7, -0.65 - 0.65);
       aiTimerMsRef.current = 0;
 
       if (matchId) {
@@ -1376,6 +1590,53 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           <div className="mt-0.5 text-[9px] font-bold text-amber-200 tabular-nums">
             {opponentHp}/{maxHp}
           </div>
+        </div>
+
+        {/* Floating Combat Damage Pop-ups (projected over each fighter, zero backdrop-blur) */}
+        <div
+          ref={heroPopupRef}
+          className="pointer-events-none absolute left-0 top-0 z-20 flex -mt-12 flex-col items-center gap-0.5"
+          style={{opacity: 0}}
+        >
+          {popups
+            .filter((p) => p.target === 'hero')
+            .map((p) => (
+              <span
+                key={p.id}
+                className={
+                  p.tone === 'blocked'
+                    ? 'animate-bounce rounded-md border border-sky-300 bg-[#081124]/95 px-1.5 py-0.5 text-xs font-black text-sky-200 shadow-lg'
+                    : p.tone === 'cancel'
+                      ? 'animate-bounce rounded-md border border-slate-400 bg-[#081124]/95 px-1.5 py-0.5 text-xs font-black text-slate-200 shadow-lg'
+                      : 'animate-bounce rounded-md border border-rose-400 bg-[#2A0912]/95 px-2 py-0.5 text-sm font-black text-rose-200 shadow-lg'
+                }
+              >
+                {p.label}
+              </span>
+            ))}
+        </div>
+
+        <div
+          ref={oppPopupRef}
+          className="pointer-events-none absolute left-0 top-0 z-20 flex -mt-12 flex-col items-center gap-0.5"
+          style={{opacity: 0}}
+        >
+          {popups
+            .filter((p) => p.target === 'opponent')
+            .map((p) => (
+              <span
+                key={p.id}
+                className={
+                  p.tone === 'super'
+                    ? 'animate-bounce rounded-md border-2 border-amber-300 bg-[#3B1E08]/95 px-2.5 py-0.5 text-base font-black text-amber-200 shadow-2xl'
+                    : p.tone === 'miss' || p.tone === 'cancel'
+                      ? 'animate-bounce rounded-md border border-slate-400 bg-[#081124]/95 px-1.5 py-0.5 text-xs font-black text-slate-200 shadow-lg'
+                      : 'animate-bounce rounded-md border border-amber-400 bg-[#1B1206]/95 px-2 py-0.5 text-sm font-black text-amber-200 shadow-lg'
+                }
+              >
+                {p.label}
+              </span>
+            ))}
         </div>
 
         {/* Initial 3D Scene Loading Curtain */}

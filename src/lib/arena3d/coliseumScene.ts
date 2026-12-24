@@ -801,12 +801,12 @@ export function buildColiseumEnvironment(
   // Player-centered spherical orbit & eye-level look state (shared yaw preserves direction on view switch)
   let chaseYaw = Math.PI * 0.5;
   let targetChaseYaw = Math.PI * 0.5;
-  let chasePitch = 0.27;
-  let targetChasePitch = 0.27;
+  let chasePitch = 0.24;
+  let targetChasePitch = 0.24;
   let fpPitch = -0.06;
   let targetFpPitch = -0.06;
-  let chaseDist = 5.45;
-  let targetChaseDist = 5.45;
+  let chaseDist = 7.2;
+  let targetChaseDist = 7.2;
   let abilityKick = 0;
   let smoothEyeY = 1.88;
   let walkBobPhase = 0;
@@ -827,12 +827,12 @@ export function buildColiseumEnvironment(
   const resetChaseOrbit = (heroPos?: THREE.Vector3, oppPos?: THREE.Vector3) => {
     targetChaseYaw = computeFacingYaw(heroPos, oppPos);
     chaseYaw = targetChaseYaw;
-    targetChasePitch = 0.27;
-    chasePitch = 0.27;
+    targetChasePitch = 0.24;
+    chasePitch = 0.24;
     targetFpPitch = -0.06;
     fpPitch = -0.06;
-    targetChaseDist = 5.45;
-    chaseDist = 5.45;
+    targetChaseDist = 7.2;
+    chaseDist = 7.2;
   };
 
   const setCameraPreset = (
@@ -870,8 +870,45 @@ export function buildColiseumEnvironment(
       cameraMode = 'preset';
       controls.enabled = true;
       if (preset === 'intro' && heroPos) {
-        desiredCamPos.set(heroPos.x - 1.2, heroPos.y + 2.1, heroPos.z + 5.0);
-        desiredLookAt.set(heroPos.x, heroPos.y + 1.45, heroPos.z);
+        const aspect = Math.max(camera.aspect || 1.78, 0.85);
+        const halfV = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+        const halfH = halfV * aspect;
+        if (oppPos) {
+          const midX = (heroPos.x + oppPos.x) * 0.5;
+          const midY = (heroPos.y + oppPos.y) * 0.5;
+          const midZ = (heroPos.z + oppPos.z) * 0.5;
+          const dx = oppPos.x - heroPos.x;
+          const dz = oppPos.z - heroPos.z;
+          const sep = Math.hypot(dx, dz);
+          let perpX = 0;
+          let perpZ = 1;
+          if (sep > 0.05) {
+            perpX = -dz / sep;
+            perpZ = dx / sep;
+            if (perpZ < 0) {
+              perpX = -perpX;
+              perpZ = -perpZ;
+            }
+          }
+          const distForHeight = 2.65 / Math.max(halfV, 0.2);
+          const distForWidth = (sep * 0.5 + 2.0) / Math.max(halfH, 0.2);
+          const idealDist = THREE.MathUtils.clamp(Math.max(distForHeight, distForWidth, 7.6), 7.6, 11.4);
+          let camX = midX + perpX * idealDist;
+          let camZ = midZ + perpZ * idealDist;
+          const r = Math.hypot(camX, camZ);
+          if (r > 11.95) {
+            const scale = 11.95 / r;
+            camX *= scale;
+            camZ *= scale;
+          }
+          desiredCamPos.set(camX, midY + THREE.MathUtils.clamp(idealDist * 0.3, 2.5, 4.1), camZ);
+          desiredLookAt.set(midX, midY + 1.18, midZ);
+        } else {
+          const distForHeight = 2.45 / Math.max(halfV, 0.2);
+          const dist = THREE.MathUtils.clamp(distForHeight, 6.2, 8.8);
+          desiredCamPos.set(heroPos.x - 1.2, heroPos.y + 2.3, heroPos.z + dist);
+          desiredLookAt.set(heroPos.x, heroPos.y + 1.2, heroPos.z);
+        }
       } else {
         desiredCamPos.copy(target.pos);
         desiredLookAt.copy(target.look);
@@ -893,7 +930,7 @@ export function buildColiseumEnvironment(
     } else {
       targetChasePitch = THREE.MathUtils.clamp(targetChasePitch + dPitchRad, 0.12, 0.96);
       if (dDist !== 0) {
-        targetChaseDist = THREE.MathUtils.clamp(targetChaseDist + dDist, 4.1, 8.8);
+        targetChaseDist = THREE.MathUtils.clamp(targetChaseDist + dDist, 4.4, 10.8);
       }
     }
   };
@@ -1014,7 +1051,8 @@ export function buildColiseumEnvironment(
       chasePitch = THREE.MathUtils.damp(chasePitch, targetChasePitch, 14, safeDt);
       chaseDist = THREE.MathUtils.damp(chaseDist, targetChaseDist, 10, safeDt);
 
-      const effectiveDist = chaseDist + abilityKick;
+      const aspectPad = Math.max(0, (1.45 - Math.max(camera.aspect || 1.78, 0.75)) * 2.4);
+      const effectiveDist = THREE.MathUtils.clamp(chaseDist + aspectPad + abilityKick, 4.4, 11.4);
       const horizDist = Math.cos(chasePitch) * effectiveDist;
       const sinYaw = Math.sin(chaseYaw);
       const cosYaw = Math.cos(chaseYaw);
@@ -1026,14 +1064,17 @@ export function buildColiseumEnvironment(
 
       chaseCamScratch.set(
         resolved.x,
-        Math.max(0.72, heroPos.y + 1.24 + jumpFollow + Math.sin(chasePitch) * effectiveDist),
+        Math.max(0.85, heroPos.y + 1.38 + jumpFollow + Math.sin(chasePitch) * effectiveDist),
         resolved.z,
       );
 
+      const lookAhead = 1.65;
+      const oppBlendX = _oppPos ? (_oppPos.x - heroPos.x) * 0.14 : 0;
+      const oppBlendZ = _oppPos ? (_oppPos.z - heroPos.z) * 0.14 : 0;
       chaseLookScratch.set(
-        heroPos.x + sinYaw * 1.22,
-        heroPos.y + 1.18 + jumpFollow * 0.65,
-        heroPos.z + cosYaw * 1.22,
+        heroPos.x + sinYaw * lookAhead + oppBlendX,
+        heroPos.y + 1.15 + jumpFollow * 0.6,
+        heroPos.z + cosYaw * lookAhead + oppBlendZ,
       );
 
       const posLambda = 11.5;

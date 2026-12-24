@@ -363,6 +363,8 @@ export interface ArenaAbilitySlot {
   usesUsed: number;
   cooldownRemainingMs: number;
   vfxKind: 'slash' | 'arrow' | 'flame' | 'water' | 'chakra' | 'gale' | 'lotus' | 'lightning';
+  requiresQuestion?: boolean;
+  isSuperpower?: boolean;
 }
 
 export interface ArenaAiOpponent {
@@ -418,6 +420,10 @@ export interface ArenaChallengeOutcome {
   abilityName: string;
   isCorrect: boolean;
   unlocked: boolean;
+  cancelled?: boolean;
+  damageDealt?: number;
+  hit?: boolean;
+  recoveryCooldownMs?: number;
   correctIndex: number;
   explanation: string;
   arenaXpEarned: number;
@@ -526,6 +532,88 @@ export interface ArenaStateResponse {
   leaderboard: ArenaLeaderboardRow[];
   equippedArenaEffect: string | null;
   equippedHeroAura: string | null;
+}
+
+// --- Phase 5: Real Student-vs-Student Online PvP Multiplayer (strictly separated from AI Arena & Learning XP) ---
+export interface ArenaPvpPlayerPublic {
+  side: 'a' | 'b';
+  callsign: string;
+  heroId: string;
+  heroName: string;
+  heroStage: 1 | 2 | 3;
+  studentLevel: number;
+  hp: number;
+  maxHp: 200;
+  x: number;
+  z: number;
+  rotY: number;
+  anim: 'idle' | 'walk' | 'run' | 'defend' | 'jump' | 'intro' | 'attack_basic' | 'attack_super' | 'superpower_1' | 'superpower_2' | 'hit' | 'victory' | 'defeat';
+  defending: boolean;
+  connected: boolean;
+  answeringQuestion: boolean;
+  pvpRating: number;
+  pvpWins: number;
+  pvpLosses: number;
+  pvpDraws: number;
+  challengesSolved: number;
+  challengesAttempted: number;
+}
+
+export interface ArenaPvpMatchPublic {
+  matchId: string;
+  subject: string;
+  questionDifficulty: ArenaQuestionDifficulty;
+  durationSec: number;
+  remainingSec: number;
+  status: 'active' | 'finished';
+  winnerSide: 'a' | 'b' | 'draw' | null;
+  winReason: 'ko' | 'timeout' | 'forfeit' | 'disconnect' | null;
+  yourSide: 'a' | 'b';
+  you: ArenaPvpPlayerPublic;
+  opponent: ArenaPvpPlayerPublic;
+  abilities: ArenaAbilitySlot[];
+  pendingChallenge: ArenaSuperpowerChallengePublic | null;
+  pausedByQuestion: boolean;
+  combatLog: ArenaCombatEvent[];
+  yourRatingDelta: number;
+  opponentDisconnectedSecLeft: number | null;
+}
+
+export interface ArenaPvpLeaderboardRow {
+  rank: number;
+  callsign: string;
+  selectedHeroId: string;
+  pvpRating: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  matchesPlayed: number;
+  isYou: boolean;
+}
+
+export interface ArenaPvpHistoryRecord {
+  matchId: string;
+  heroId: string;
+  heroName: string;
+  opponentCallsign: string;
+  opponentHeroName: string;
+  subject: string;
+  outcome: 'victory' | 'defeat' | 'draw';
+  reason: 'ko' | 'timeout' | 'forfeit' | 'disconnect';
+  ratingDelta: number;
+  challengesSolved: number;
+  challengesAttempted: number;
+  playedAt: string;
+}
+
+export interface ArenaPvpStatsPayload {
+  pvpRating: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  matchesPlayed: number;
+  leaderboard: ArenaPvpLeaderboardRow[];
+  history: ArenaPvpHistoryRecord[];
 }
 
 // --- Function 11: Lucky Royale (Predetermined Milestone Rewards) ---

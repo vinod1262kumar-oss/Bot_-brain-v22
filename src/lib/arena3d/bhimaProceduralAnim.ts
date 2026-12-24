@@ -792,9 +792,12 @@ export function buildProceduralMixamoClips(
     }
   });
 
-  const hips = boneMap.get('mixamorig:Hips');
-  const leftShoulder = boneMap.get('mixamorig:LeftShoulder');
-  const rightShoulder = boneMap.get('mixamorig:RightShoulder');
+  const getBone = (name: string): THREE.Object3D | undefined =>
+    boneMap.get(name) ?? boneMap.get(name.replace(/:/g, ''));
+
+  const hips = getBone('mixamorig:Hips');
+  const leftShoulder = getBone('mixamorig:LeftShoulder');
+  const rightShoulder = getBone('mixamorig:RightShoulder');
   if (!hips || !leftShoulder || !rightShoulder) {
     return [];
   }
@@ -825,7 +828,7 @@ export function buildProceduralMixamoClips(
   const charFwd = new THREE.Vector3().crossVectors(charLeft, charUp).normalize();
 
   for (const {name} of PARENT_CHAIN) {
-    const b = boneMap.get(name);
+    const b = getBone(name);
     if (!b) continue;
     const wq = new THREE.Quaternion();
     b.getWorldQuaternion(wq);
@@ -879,16 +882,17 @@ export function buildProceduralMixamoClips(
     );
 
     // 2. Bone quaternion tracks computed hierarchically in character space
-    const boneQuatArrays = new Map<string, number[]>();
+    const boneQuatArrays = new Map<string, {actualName: string; values: number[]}>();
     for (const {name} of PARENT_CHAIN) {
-      if (boneMap.has(name)) boneQuatArrays.set(name, []);
+      const b = getBone(name);
+      if (b) boneQuatArrays.set(name, {actualName: b.name, values: []});
     }
 
     for (const f of frames) {
       const frameWorldQ = new Map<string, THREE.Quaternion>();
 
       for (const {name, parent} of PARENT_CHAIN) {
-        const b = boneMap.get(name);
+        const b = getBone(name);
         if (!b) continue;
         const rWQ = restWorldQ.get(name)!;
         const [pDeg, yDeg, rDeg] = f.bones[name] ?? [0, 0, 0];
@@ -907,13 +911,13 @@ export function buildProceduralMixamoClips(
         qParentInv.copy(parentWQ).invert();
         qLocalTarget.copy(qParentInv).multiply(qWorldTarget).normalize();
 
-        const arr = boneQuatArrays.get(name)!;
+        const arr = boneQuatArrays.get(name)!.values;
         arr.push(qLocalTarget.x, qLocalTarget.y, qLocalTarget.z, qLocalTarget.w);
       }
     }
 
-    for (const [name, values] of boneQuatArrays.entries()) {
-      tracks.push(new THREE.QuaternionKeyframeTrack(`${name}.quaternion`, times, values));
+    for (const {actualName, values} of boneQuatArrays.values()) {
+      tracks.push(new THREE.QuaternionKeyframeTrack(`${actualName}.quaternion`, times, values));
     }
 
     const clip = new THREE.AnimationClip(`procedural_${state}`, spec.duration, tracks);

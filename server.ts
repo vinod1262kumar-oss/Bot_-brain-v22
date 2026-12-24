@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import express from 'express';
 import type {NextFunction, Request, Response} from 'express';
@@ -14,7 +15,9 @@ import {
   ARENA_DAILY_COIN_CAP,
   ARENA_DAMAGE_TIERS,
   ARENA_FALLBACK_QUESTION_BANK,
+  ARENA_MAX_RADIUS_METERS,
   ARENA_MODE_CONFIG,
+  ARENA_WRONG_ANSWER_COOLDOWN_MS,
   ROYALE_FEATURED_REWARD,
   SHOP_CATALOG,
   SHOP_ITEM_BY_ID,
@@ -22,6 +25,7 @@ import {
   computeArenaProgress,
   getPredeterminedRoyaleItem,
 } from './src/lib/phase3Catalog.ts';
+import {attachArenaMultiplayer, buildPvpStatsPayload} from './server/arenaMultiplayer.ts';
 import type {
   AchievementUnlockRecord,
   ArenaAbilityTier,
@@ -214,6 +218,12 @@ interface ServerArenaMatch {
   coinsEarned: number;
   startedAt: string;
   completedAt?: string;
+  // Server-tracked spatial & guard state (anti-spoof validation)
+  heroPos?: {x: number; z: number};
+  opponentPos?: {x: number; z: number};
+  lastPosSyncMs?: number;
+  playerDefending?: boolean;
+  playerDefendingAtMs?: number;
   // Legacy support for pre-existing saved records
   currentRound?: number;
   totalRounds?: number;
@@ -1620,6 +1630,26 @@ interface AuthedRequest extends Request {
   authedUser?: AuthedUser;
 }
 
+async function verifyFirebaseIdToken(token: string): Promise<AuthedUser | null> {
+  if (!token || !firebaseProjectId) {
+    return null;
+  }
+  try {
+    const {payload} = await jwtVerify(token, firebaseJWKS, {
+      issuer: `https://securetoken.google.com/${firebaseProjectId}`,
+      audience: firebaseProjectId,
+    });
+    const uid = typeof payload.sub === 'string' ? payload.sub : '';
+    const emailVerified = payload.email_verified === true;
+    if (!uid || !SAFE_ID_PATTERN.test(uid)) {
+      return null;
+    }
+    return {uid, emailVerified};
+  } catch {
+    return null;
+  }
+}
+
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   const header = req.headers.authorization;
   if (!header || !header.startsWith('Bearer ')) {
@@ -1631,22 +1661,13 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     res.status(401).json({error: 'Authentication service is not configured.'});
     return;
   }
-  try {
-    const {payload} = await jwtVerify(token, firebaseJWKS, {
-      issuer: `https://securetoken.google.com/${firebaseProjectId}`,
-      audience: firebaseProjectId,
-    });
-    const uid = typeof payload.sub === 'string' ? payload.sub : '';
-    const emailVerified = payload.email_verified === true;
-    if (!uid || !SAFE_ID_PATTERN.test(uid)) {
-      res.status(401).json({error: 'Invalid user identity token.'});
-      return;
-    }
-    req.authedUser = {uid, emailVerified};
-    next();
-  } catch {
+  const verified = await verifyFirebaseIdToken(token);
+  if (!verified) {
     res.status(401).json({error: 'Your session expired. Please sign in again.'});
+    return;
   }
+  req.authedUser = verified;
+  next();
 }
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -3895,13 +3916,15 @@ async function startServer() {
         startedAtMs: nowMs,
         pausedAtMs: null,
         pausedTotalMs: 0,
-        unlockedTiers:
-          mode === 'training'
-            ? ['basic', 'advanced', 'rare', 'epic', 'ultimate']
-            : ['basic', 'advanced'],
+        unlockedTiers: ['basic', 'advanced', 'rare', 'epic', 'ultimate'],
         cooldownEndsAtMs: {},
         abilityUses: {},
         lastAiStrikeMs: nowMs,
+        heroPos: {x: -2.7, z: 0.65},
+        opponentPos: {x: 2.7, z: -0.65},
+        lastPosSyncMs: nowMs,
+        playerDefending: false,
+        playerDefendingAtMs: nowMs,
         usedQuestionHashes: [],
         pendingChallenge: null,
         challengesAttempted: 0,
@@ -3949,153 +3972,91 @@ async function startServer() {
     }
   });
 
-  // Server-authoritative real-time ability cast validation (enforces unlock, cooldown, uses, distance, & 10/20/30/40/50 HP clamp)
+  function clampArenaPos(rawX: unknown, rawZ: unknown, fallback: {x: number; z: number}): {x: number; z: number} {
+    const x = typeof rawX === 'number' && Number.isFinite(rawX) ? rawX : fallback.x;
+    const z = typeof rawZ === 'number' && Number.isFinite(rawZ) ? rawZ : fallback.z;
+    const r = Math.hypot(x, z);
+    if (r > ARENA_MAX_RADIUS_METERS && r > 0) {
+      return {
+        x: (x / r) * ARENA_MAX_RADIUS_METERS,
+        z: (z / r) * ARENA_MAX_RADIUS_METERS,
+      };
+    }
+    return {x, z};
+  }
+
+  function applyClampedMove(
+    prev: {x: number; z: number},
+    next: {x: number; z: number},
+    elapsedMs: number,
+    maxSpeedMps: number,
+  ): {x: number; z: number} {
+    const dtSec = Math.max(0.05, Math.min(2.5, elapsedMs / 1000));
+    const maxStep = dtSec * maxSpeedMps + 1.25;
+    const dx = next.x - prev.x;
+    const dz = next.z - prev.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist > maxStep && dist > 0) {
+      return clampArenaPos(prev.x + (dx / dist) * maxStep, prev.z + (dz / dist) * maxStep, prev);
+    }
+    return clampArenaPos(next.x, next.z, prev);
+  }
+
+  function getServerMatchDistance(match: ServerArenaMatch): number {
+    const h = match.heroPos ?? {x: -2.7, z: 0.65};
+    const o = match.opponentPos ?? {x: 2.7, z: -0.65};
+    return Math.hypot(o.x - h.x, o.z - h.z);
+  }
+
+  // Server-tracked position & guard sync (prevents client distance/guard spoofing)
+  app.post('/api/arena/sync', requireAuth, (req: AuthedRequest, res: Response) => {
+    const user = req.authedUser;
+    if (!user) {
+      res.status(401).json({error: 'Sign in required.'});
+      return;
+    }
+    const body = req.body ?? {};
+    const matchId = typeof body.matchId === 'string' ? body.matchId.trim() : '';
+    if (!SAFE_ID_PATTERN.test(matchId)) {
+      res.status(400).json({error: 'Invalid match ID.'});
+      return;
+    }
+    try {
+      const ledger = loadXpLedger(user.uid);
+      const match = ledger.arenaMatches[matchId];
+      if (!match || match.status !== 'active' || match.pausedAtMs) {
+        res.json({ok: false});
+        return;
+      }
+      const nowMs = Date.now();
+      const elapsedMs = Math.max(50, nowMs - (match.lastPosSyncMs ?? match.startedAtMs));
+      const prevHero = match.heroPos ?? {x: -2.7, z: 0.65};
+      const prevOpp = match.opponentPos ?? {x: 2.7, z: -0.65};
+      match.heroPos = applyClampedMove(prevHero, clampArenaPos(body.hx, body.hz, prevHero), elapsedMs, 7.2);
+      match.opponentPos = applyClampedMove(prevOpp, clampArenaPos(body.ox, body.oz, prevOpp), elapsedMs, 4.8);
+      match.lastPosSyncMs = nowMs;
+      match.playerDefending = Boolean(body.defending);
+      match.playerDefendingAtMs = nowMs;
+      saveXpLedger(ledger);
+      res.json({ok: true, distanceMeters: Number(getServerMatchDistance(match).toFixed(2))});
+    } catch {
+      res.status(500).json({error: 'Position sync failed.'});
+    }
+  });
+
+  // Direct cast is blocked: every 20/30/40 HP attack and 50 HP Superpower MUST pass a server-graded subject question first
   app.post('/api/arena/cast', requireAuth, (req: AuthedRequest, res: Response) => {
     const user = req.authedUser;
     if (!user) {
       res.status(401).json({error: 'Sign in required.'});
       return;
     }
-    if (!user.emailVerified) {
-      res.status(403).json({error: 'Please verify your email address first.'});
-      return;
-    }
-
-    const body = req.body ?? {};
-    const matchId = typeof body.matchId === 'string' ? body.matchId.trim() : '';
-    const slotId = typeof body.slotId === 'string' ? body.slotId.trim() : '';
-    const distanceMeters =
-      typeof body.distanceMeters === 'number' && Number.isFinite(body.distanceMeters)
-        ? Math.max(0, body.distanceMeters)
-        : 999;
-
-    if (!SAFE_ID_PATTERN.test(matchId)) {
-      res.status(400).json({error: 'Invalid Arena match reference.'});
-      return;
-    }
-    if (
-      slotId !== 'basic' &&
-      slotId !== 'advanced' &&
-      slotId !== 'rare' &&
-      slotId !== 'epic' &&
-      slotId !== 'ultimate'
-    ) {
-      res.status(400).json({error: 'Invalid Arena ability slot.'});
-      return;
-    }
-
-    try {
-      const ledger = loadXpLedger(user.uid);
-      const match = ledger.arenaMatches[matchId];
-      if (!match) {
-        res.status(404).json({error: 'Arena match not found.'});
-        return;
-      }
-      if (match.status !== 'active') {
-        res.status(400).json({error: 'This Arena match has already ended.'});
-        return;
-      }
-      if (match.pausedAtMs) {
-        res.status(400).json({error: 'Answer or close the Superpower Challenge before casting.'});
-        return;
-      }
-
-      const nowMs = Date.now();
-      if (getMatchRemainingSec(match, nowMs) <= 0) {
-        const timeoutOutcome =
-          match.heroHp > match.opponentHp
-            ? 'victory'
-            : match.heroHp < match.opponentHp
-              ? 'defeat'
-              : 'draw';
-        finalizeArenaMatch(ledger, match, timeoutOutcome);
-        saveXpLedger(ledger);
-        res.json({match: toPublicArenaMatch(match), arenaState: buildArenaStatePayload(ledger, user.uid)});
-        return;
-      }
-
-      const mode: ArenaGameMode = match.mode || 'practice';
-      const slots = buildHeroAbilitySlots(
-        match.heroId,
-        match.unlockedTiers,
-        match.abilityUses,
-        match.cooldownEndsAtMs,
-        nowMs,
-        mode,
-      );
-      const slot = slots.find((s) => s.slotId === slotId);
-      if (!slot) {
-        res.status(400).json({error: 'Ability slot unavailable.'});
-        return;
-      }
-      if (!slot.unlocked) {
-        res.status(403).json({
-          error: `${slot.name} (${slot.tierLabel}) is locked. Click Unlock Superpower to earn it with a question!`,
-        });
-        return;
-      }
-      if (slot.maxUses !== null && slot.usesUsed >= slot.maxUses) {
-        res.status(400).json({error: `${slot.name} has reached its ${slot.maxUses}-use limit for this match.`});
-        return;
-      }
-      if (slot.cooldownRemainingMs > 120) {
-        res.status(429).json({
-          error: `${slot.name} is still cooling down (${(slot.cooldownRemainingMs / 1000).toFixed(1)}s left).`,
-        });
-        return;
-      }
-
-      // Range plausibility check (cannot exceed server ability range by wide margin)
-      const inRange = distanceMeters <= slot.rangeMeters + 1.5;
-      const rawDamage = inRange ? ARENA_DAMAGE_TIERS[slot.tier].damage : 0;
-      const clampedDamage = Math.min(match.opponentHp, rawDamage);
-
-      match.abilityUses[slot.slotId] = (match.abilityUses[slot.slotId] ?? 0) + 1;
-      match.cooldownEndsAtMs[slot.slotId] = nowMs + slot.cooldownMs;
-      match.opponentHp = Math.max(0, match.opponentHp - clampedDamage);
-
-      match.combatLog.push({
-        id: `ev_${crypto.randomBytes(4).toString('hex')}`,
-        atMs: nowMs,
-        actor: 'hero',
-        label: inRange ? `${slot.name} (${slot.tierLabel})` : `${slot.name} Out of Range`,
-        damage: clampedDamage,
-        tier: slot.tier,
-        note: inRange ? `${match.heroName} dealt ${clampedDamage} fantasy damage.` : 'Move closer to connect!',
-      });
-      if (match.combatLog.length > 24) {
-        match.combatLog = match.combatLog.slice(-24);
-      }
-
-      if (match.opponentHp <= 0) {
-        if (mode === 'training') {
-          match.opponentHp = 200;
-          match.combatLog.push({
-            id: `ev_${crypto.randomBytes(4).toString('hex')}`,
-            atMs: nowMs,
-            actor: 'system',
-            label: 'Construct Regenerated',
-            damage: 0,
-            note: 'Training construct reset to 200 HP for continued practice.',
-          });
-        } else {
-          finalizeArenaMatch(ledger, match, 'victory');
-        }
-      }
-
-      saveXpLedger(ledger);
-      res.json({
-        hit: inRange,
-        damageDealt: clampedDamage,
-        match: toPublicArenaMatch(match),
-        arenaState: buildArenaStatePayload(ledger, user.uid),
-      });
-    } catch {
-      res.status(500).json({error: 'Could not resolve Arena attack right now.'});
-    }
+    res.status(409).json({
+      error: 'Every attack and Superpower requires answering a subject question first. Tap the move to launch your challenge.',
+    });
   });
 
-  // Server-authoritative AI strike resolution (rate-limited + bounded damage + block mitigation)
+  // Server-authoritative AI strike resolution (rate-limited + server distance + server guard state)
   app.post('/api/arena/ai-tick', requireAuth, (req: AuthedRequest, res: Response) => {
     const user = req.authedUser;
     if (!user) {
@@ -4104,7 +4065,6 @@ async function startServer() {
     }
     const body = req.body ?? {};
     const matchId = typeof body.matchId === 'string' ? body.matchId.trim() : '';
-    const blocking = Boolean(body.blocking);
     if (!SAFE_ID_PATTERN.test(matchId)) {
       res.status(400).json({error: 'Invalid match ID.'});
       return;
@@ -4139,6 +4099,22 @@ async function startServer() {
         return;
       }
 
+      // Sync optional coordinates safely before checking range
+      if (typeof body.hx === 'number' && typeof body.hz === 'number' && typeof body.ox === 'number' && typeof body.oz === 'number') {
+        const elapsedMs = Math.max(50, nowMs - (match.lastPosSyncMs ?? match.startedAtMs));
+        const prevHero = match.heroPos ?? {x: -2.7, z: 0.65};
+        const prevOpp = match.opponentPos ?? {x: 2.7, z: -0.65};
+        match.heroPos = applyClampedMove(prevHero, clampArenaPos(body.hx, body.hz, prevHero), elapsedMs, 7.2);
+        match.opponentPos = applyClampedMove(prevOpp, clampArenaPos(body.ox, body.oz, prevOpp), elapsedMs, 4.8);
+        match.lastPosSyncMs = nowMs;
+      }
+
+      const distMeters = getServerMatchDistance(match);
+      if (distMeters > 5.4) {
+        res.json({struck: false, match: toPublicArenaMatch(match)});
+        return;
+      }
+
       const minIntervalMap = {
         Foundation: 3200,
         Intermediate: 2700,
@@ -4150,6 +4126,10 @@ async function startServer() {
         res.json({struck: false, match: toPublicArenaMatch(match)});
         return;
       }
+
+      // Trust server-tracked guard state only if recently synced (within 2.5s)
+      const guardFresh = nowMs - (match.playerDefendingAtMs ?? 0) <= 2500;
+      const blocking = guardFresh ? Boolean(match.playerDefending) : false;
 
       match.lastAiStrikeMs = nowMs;
       const baseAiDmgMap = {
@@ -4188,6 +4168,7 @@ async function startServer() {
       saveXpLedger(ledger);
       res.json({
         struck: true,
+        blocked: blocking,
         damageToHero: clampedDmg,
         match: toPublicArenaMatch(match),
         arenaState: buildArenaStatePayload(ledger, user.uid),
@@ -4197,7 +4178,7 @@ async function startServer() {
     }
   });
 
-  // Pause match & request an educational Superpower Unlock question (never interrupts automatically)
+  // Pause match & request an educational subject question for ANY normal attack (20/30/40 HP) or Superpower (50 HP)
   app.post('/api/arena/challenge/request', requireAuth, async (req: AuthedRequest, res: Response) => {
     const user = req.authedUser;
     if (!user) {
@@ -4216,8 +4197,14 @@ async function startServer() {
       res.status(400).json({error: 'Invalid match ID.'});
       return;
     }
-    if (slotId !== 'rare' && slotId !== 'epic' && slotId !== 'ultimate') {
-      res.status(400).json({error: 'Only Rare, Epic, and Ultimate Superpowers require unlock challenges.'});
+    if (
+      slotId !== 'basic' &&
+      slotId !== 'advanced' &&
+      slotId !== 'rare' &&
+      slotId !== 'epic' &&
+      slotId !== 'ultimate'
+    ) {
+      res.status(400).json({error: 'Invalid Arena attack or Superpower slot.'});
       return;
     }
 
@@ -4228,20 +4215,74 @@ async function startServer() {
         res.status(404).json({error: 'No active match found.'});
         return;
       }
-      if (match.unlockedTiers.includes(slotId)) {
-        res.status(400).json({error: 'This Superpower tier is already unlocked for this battle.'});
-        return;
-      }
 
+      // Idempotent guard: never open duplicate questions on repeated taps
       if (match.pendingChallenge) {
         res.json({match: toPublicArenaMatch(match)});
         return;
       }
 
-      const slots = buildHeroAbilitySlots(match.heroId, match.unlockedTiers);
+      const nowMs = Date.now();
+      if (getMatchRemainingSec(match, nowMs) <= 0) {
+        const timeoutOutcome =
+          match.heroHp > match.opponentHp
+            ? 'victory'
+            : match.heroHp < match.opponentHp
+              ? 'defeat'
+              : 'draw';
+        finalizeArenaMatch(ledger, match, timeoutOutcome);
+        saveXpLedger(ledger);
+        res.json({match: toPublicArenaMatch(match), arenaState: buildArenaStatePayload(ledger, user.uid)});
+        return;
+      }
+
+      // Optionally sync coordinates with speed clamp before verifying range
+      if (
+        typeof body.hx === 'number' &&
+        typeof body.hz === 'number' &&
+        typeof body.ox === 'number' &&
+        typeof body.oz === 'number'
+      ) {
+        const elapsedMs = Math.max(50, nowMs - (match.lastPosSyncMs ?? match.startedAtMs));
+        const prevHero = match.heroPos ?? {x: -2.7, z: 0.65};
+        const prevOpp = match.opponentPos ?? {x: 2.7, z: -0.65};
+        match.heroPos = applyClampedMove(prevHero, clampArenaPos(body.hx, body.hz, prevHero), elapsedMs, 7.2);
+        match.opponentPos = applyClampedMove(prevOpp, clampArenaPos(body.ox, body.oz, prevOpp), elapsedMs, 4.8);
+        match.lastPosSyncMs = nowMs;
+      }
+
+      const mode: ArenaGameMode = match.mode || 'practice';
+      const slots = buildHeroAbilitySlots(
+        match.heroId,
+        match.unlockedTiers,
+        match.abilityUses,
+        match.cooldownEndsAtMs,
+        nowMs,
+        mode,
+      );
       const targetSlot = slots.find((s) => s.slotId === slotId);
       if (!targetSlot) {
         res.status(400).json({error: 'Unknown ability tier.'});
+        return;
+      }
+      if (targetSlot.maxUses !== null && targetSlot.usesUsed >= targetSlot.maxUses) {
+        res.status(400).json({
+          error: `${targetSlot.name} has reached its ${targetSlot.maxUses}-use limit for this match.`,
+        });
+        return;
+      }
+      if (targetSlot.cooldownRemainingMs > 120) {
+        res.status(429).json({
+          error: `${targetSlot.name} is still cooling down (${(targetSlot.cooldownRemainingMs / 1000).toFixed(1)}s left).`,
+        });
+        return;
+      }
+
+      const distMeters = getServerMatchDistance(match);
+      if (distMeters > targetSlot.rangeMeters + 1.5) {
+        res.status(400).json({
+          error: `Move closer for ${targetSlot.name}! (${distMeters.toFixed(1)}m / ${targetSlot.rangeMeters.toFixed(1)}m max range)`,
+        });
         return;
       }
 
@@ -4257,7 +4298,7 @@ async function startServer() {
             ? requestedSubject
             : '';
       if (!activeSubject) {
-        res.status(400).json({error: 'Please select a study subject before unlocking a Superpower.'});
+        res.status(400).json({error: 'Please select a study subject before attacking.'});
         return;
       }
       if (match.subject !== activeSubject) {
@@ -4276,8 +4317,8 @@ async function startServer() {
         usedQuestionHashes: match.usedQuestionHashes,
       });
 
-      const nowMs = Date.now();
-      match.pausedAtMs = nowMs;
+      const pausedAt = Date.now();
+      match.pausedAtMs = pausedAt;
       match.usedQuestionHashes.push(shortHash(generated.question.prompt.toLowerCase()));
       match.pendingChallenge = {
         ...generated.question,
@@ -4298,12 +4339,12 @@ async function startServer() {
           ? (err as {statusCode: number}).statusCode
           : 500;
       res.status(status).json({
-        error: err instanceof Error ? err.message : 'Could not prepare a Superpower Challenge right now.',
+        error: err instanceof Error ? err.message : 'Could not prepare your battle question right now.',
       });
     }
   });
 
-  // Grade answer strictly server-side, prevent replay, unlock superpower on correct only, show short explanation
+  // Grade answer strictly server-side: correct applies exact 20/30/40/50 HP damage; wrong cancels attack (0 damage) + short recovery cooldown
   app.post('/api/arena/challenge/answer', requireAuth, (req: AuthedRequest, res: Response) => {
     const user = req.authedUser;
     if (!user) {
@@ -4335,7 +4376,7 @@ async function startServer() {
         return;
       }
       if (!match.pendingChallenge || match.pendingChallenge.challengeId !== challengeId) {
-        res.status(409).json({error: 'This Superpower Challenge has already been answered or closed.'});
+        res.status(409).json({error: 'This question has already been answered or closed.'});
         return;
       }
 
@@ -4348,38 +4389,82 @@ async function startServer() {
         match.pausedAtMs = null;
       }
 
+      // Single-use clear immediately prevents replay/double-damage
+      match.pendingChallenge = null;
+
       const isCorrect = selectedIndex === challenge.correctIndex;
+      const tierCfg = ARENA_DAMAGE_TIERS[challenge.tier];
+      const mode: ArenaGameMode = match.mode || 'practice';
+      const slotCooldownMs =
+        mode === 'training' ? Math.round(tierCfg.cooldownMs * 0.65) : tierCfg.cooldownMs;
+
       let arenaXpEarned = 0;
+      let damageDealt = 0;
+      let hit = false;
+      let recoveryCooldownMs = 0;
+
       if (isCorrect) {
-        if (!match.unlockedTiers.includes(challenge.tier)) {
-          match.unlockedTiers.push(challenge.tier);
+        const distMeters = getServerMatchDistance(match);
+        const inRange = distMeters <= tierCfg.rangeMeters + 1.5;
+        if (inRange) {
+          damageDealt = Math.min(match.opponentHp, tierCfg.damage);
+          match.opponentHp = Math.max(0, match.opponentHp - damageDealt);
+          hit = true;
+          match.abilityUses[challenge.slotId] = (match.abilityUses[challenge.slotId] ?? 0) + 1;
         }
+        match.cooldownEndsAtMs[challenge.slotId] = nowMs + slotCooldownMs;
         match.challengesSolved += 1;
-        if (match.mode !== 'training') {
-          arenaXpEarned = match.mode === 'challenge' ? 16 : 12;
+        if (mode !== 'training') {
+          arenaXpEarned = tierCfg.isSuperpower ? 14 : mode === 'challenge' ? 10 : 8;
           ledger.arenaXp += arenaXpEarned;
           match.totalArenaXpEarned += arenaXpEarned;
         }
+        match.combatLog.push({
+          id: `ev_${crypto.randomBytes(4).toString('hex')}`,
+          atMs: nowMs,
+          actor: 'hero',
+          label: `${challenge.abilityName} (${tierCfg.damage} HP)`,
+          damage: damageDealt,
+          tier: challenge.tier,
+          note: hit
+            ? `Correct answer! Dealt ${damageDealt} damage (+${arenaXpEarned} Arena XP).`
+            : 'Correct answer, but target moved out of range.',
+        });
+
+        if (match.opponentHp <= 0) {
+          if (mode === 'training') {
+            match.opponentHp = 200;
+            match.combatLog.push({
+              id: `ev_${crypto.randomBytes(4).toString('hex')}`,
+              atMs: nowMs,
+              actor: 'system',
+              label: 'Construct Regenerated',
+              damage: 0,
+              note: 'Training construct reset to 200 HP for continued practice.',
+            });
+          } else {
+            finalizeArenaMatch(ledger, match, 'victory');
+          }
+        }
+      } else {
+        // Confirmed rule: cancel attack completely (0 damage), apply short recovery cooldown, do NOT consume Superpower uses
+        recoveryCooldownMs = ARENA_WRONG_ANSWER_COOLDOWN_MS;
+        match.cooldownEndsAtMs[challenge.slotId] = nowMs + recoveryCooldownMs;
+        match.combatLog.push({
+          id: `ev_${crypto.randomBytes(4).toString('hex')}`,
+          atMs: nowMs,
+          actor: 'system',
+          label: `${challenge.abilityName} Cancelled`,
+          damage: 0,
+          tier: challenge.tier,
+          note: `Incorrect answer — 0 damage (${(recoveryCooldownMs / 1000).toFixed(1)}s recovery).`,
+        });
       }
 
-      match.combatLog.push({
-        id: `ev_${crypto.randomBytes(4).toString('hex')}`,
-        atMs: nowMs,
-        actor: 'system',
-        label: isCorrect
-          ? `${challenge.abilityName} Unlocked!`
-          : `${challenge.abilityName} Locked`,
-        damage: 0,
-        note: isCorrect
-          ? `Solved ${match.questionDifficulty} ${match.subject} question (+${arenaXpEarned} Arena XP).`
-          : 'Incorrect answer — superpower stayed locked.',
-      });
       if (match.combatLog.length > 24) {
         match.combatLog = match.combatLog.slice(-24);
       }
 
-      // Single-use clear: prevents replaying the same question/answer
-      match.pendingChallenge = null;
       saveXpLedger(ledger);
 
       res.json({
@@ -4389,6 +4474,10 @@ async function startServer() {
           abilityName: challenge.abilityName,
           isCorrect,
           unlocked: isCorrect,
+          cancelled: !isCorrect,
+          hit,
+          damageDealt,
+          recoveryCooldownMs,
           correctIndex: challenge.correctIndex,
           explanation: challenge.explanation,
           arenaXpEarned,
@@ -4397,7 +4486,7 @@ async function startServer() {
         arenaState: buildArenaStatePayload(ledger, user.uid),
       });
     } catch {
-      res.status(500).json({error: 'Could not evaluate Superpower Challenge answer.'});
+      res.status(500).json({error: 'Could not evaluate challenge answer.'});
     }
   });
 
@@ -4425,6 +4514,12 @@ async function startServer() {
         match.pausedTotalMs += pausedSpan;
         match.lastAiStrikeMs += pausedSpan;
         match.pausedAtMs = null;
+      }
+      if (match.pendingChallenge) {
+        match.cooldownEndsAtMs[match.pendingChallenge.slotId] = Math.max(
+          match.cooldownEndsAtMs[match.pendingChallenge.slotId] ?? 0,
+          nowMs + 1200,
+        );
       }
       match.pendingChallenge = null;
       saveXpLedger(ledger);
@@ -4925,6 +5020,23 @@ async function startServer() {
     }
   });
 
+  // Separate Online PvP stats & leaderboard endpoint (strictly isolated from learning XP and AI Arena ledger)
+  app.get('/api/arena/pvp/stats', requireAuth, (req: AuthedRequest, res: Response) => {
+    const user = req.authedUser;
+    if (!user) {
+      res.status(401).json({error: 'Sign in required.'});
+      return;
+    }
+    try {
+      const ledger = loadXpLedger(user.uid);
+      const callsign = ledger.arenaCallsign?.trim() || getDefaultArenaCallsign(user.uid);
+      const stats = buildPvpStatsPayload(user.uid, callsign, ledger.selectedHeroId || 'bhima');
+      res.json(stats);
+    } catch {
+      res.status(500).json({error: 'Could not load PvP stats right now.'});
+    }
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
       server: {middlewareMode: true},
@@ -4939,8 +5051,46 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Bot_ brain server listening on http://localhost:${PORT}`);
+  const httpServer = http.createServer(app);
+  const pvpServer = attachArenaMultiplayer(httpServer, {
+    verifyIdToken: verifyFirebaseIdToken,
+    getPlayerProfile: (uid) => {
+      const ledger = loadXpLedger(uid);
+      const charPayload = buildCharactersPayload(ledger);
+      const heroStages: Record<string, 1 | 2 | 3> = {};
+      const heroNames: Record<string, string> = {};
+      const unlockedHeroIds: string[] = [];
+      for (const h of charPayload.heroes) {
+        const cfg = SERVER_HERO_ROSTER.find((r) => r.id === h.id);
+        heroStages[h.id] = h.stage;
+        heroNames[h.id] = cfg?.name || h.id;
+        if (h.unlocked) unlockedHeroIds.push(h.id);
+      }
+      return {
+        uid,
+        callsign: ledger.arenaCallsign?.trim() || getDefaultArenaCallsign(uid),
+        selectedHeroId: ledger.selectedHeroId || 'bhima',
+        unlockedHeroIds,
+        heroStages,
+        heroNames,
+        studentLevel: charPayload.level,
+        classLevel: '',
+      };
+    },
+    generateQuestion: async (params) => {
+      return generateSuperpowerQuestion(params);
+    },
+    validateMaterialOwner: (uid, materialId) => {
+      const check = loadOwnedMaterialForArena(uid, materialId);
+      return check.ok;
+    },
+    isFutureSlot: (heroId) => FUTURE_SLOT_ID_PATTERN.test(heroId),
+  });
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(
+      `Bot_ brain server listening on http://localhost:${PORT} (WS PvP /ws/arena ready · online=${pvpServer.getOnlineCount()})`,
+    );
   });
 }
 

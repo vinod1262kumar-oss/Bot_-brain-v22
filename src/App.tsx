@@ -407,6 +407,25 @@ function BotBrainApp() {
     }
   }, [activeRoute, exitArenaFullscreenAndLandscape]);
 
+  // Handle browser Back / hardware Back safely while in Fight Arena
+  useEffect(() => {
+    const handlePopState = (event: PopStateEvent) => {
+      if (activeRouteRef.current !== 'arena') return;
+      const state = event.state as {botBrainRoute?: AppRoute} | null;
+      const nextRoute = state?.botBrainRoute && state.botBrainRoute !== 'arena'
+        ? state.botBrainRoute
+        : 'dashboard';
+      activeRouteRef.current = nextRoute;
+      exitArenaFullscreenAndLandscape();
+      setActiveRoute(nextRoute);
+      setMobileMenuOpen(false);
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+    };
+  }, [exitArenaFullscreenAndLandscape]);
+
   // Cleanup on unmount
   useEffect(() => {
     return () => {
@@ -969,9 +988,21 @@ function BotBrainApp() {
 
   const navigate = (route: AppRoute) => {
     if (route === 'arena' && activeRouteRef.current !== 'arena') {
+      const previousRoute = activeRouteRef.current;
+      try {
+        window.history.replaceState({botBrainRoute: previousRoute}, '');
+        window.history.pushState({botBrainRoute: 'arena'}, '');
+      } catch {
+        // Ignore history restrictions in sandboxed environments
+      }
       activeRouteRef.current = 'arena';
       enterArenaFullscreenAndLandscape();
     } else if (route !== 'arena' && activeRouteRef.current === 'arena') {
+      try {
+        window.history.replaceState({botBrainRoute: route}, '');
+      } catch {
+        // Ignore history restrictions in sandboxed environments
+      }
       activeRouteRef.current = route;
       exitArenaFullscreenAndLandscape();
     }
@@ -1476,6 +1507,8 @@ function BotBrainApp() {
               onOpenShop={() => navigate('shop')}
               onCoinsUpdated={handleCoinsUpdated}
               onRefreshData={handleRefreshData}
+              onRequestArenaFullscreen={enterArenaFullscreenAndLandscape}
+              onExitArenaFullscreen={exitArenaFullscreenAndLandscape}
             />
           </Suspense>
         </ErrorBoundary>

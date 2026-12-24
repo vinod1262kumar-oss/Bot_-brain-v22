@@ -190,4 +190,17 @@
   .arena-landscape-shell:not([data-orientation-locked='true']):has([data-arena-modal='true']) {
     overflow: hidden;
   }
+
+  .arena-landscape-shell:not([data-orientation-locked='true']):has([data-arena-immersive='true']) > div {
+    height: 100%;
+    min-height: 100%;
+    overflow: hidden;
+  }
 }
+
+html:has([data-arena-immersive='true']),
+body:has([data-arena-immersive='true']) {
+  overflow: hidden;
+  overscroll-behavior: none;
+}
+

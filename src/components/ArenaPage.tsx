@@ -13,6 +13,7 @@ import {
   Eye,
   FileText,
   Flame,
+  Globe,
   History,
   Lock,
   Maximize2,
@@ -42,6 +43,7 @@ import {
   type MiniMapNormalizedCoords,
   type MotionCamStatus,
 } from '@/src/components/Arena3DViewport';
+import {ArenaOnlinePvpPanel} from '@/src/components/ArenaOnlinePvpPanel';
 import {HeroStage3D} from '@/src/components/HeroStage3D';
 import {
   CHARACTER_BY_ID,
@@ -77,9 +79,11 @@ interface ArenaPageProps {
   onOpenShop: () => void;
   onCoinsUpdated: (coins: number) => void;
   onRefreshData: () => Promise<void>;
+  onRequestArenaFullscreen?: () => void;
+  onExitArenaFullscreen?: () => void;
 }
 
-type ArenaTab = 'battle' | 'leaderboard' | 'history';
+type ArenaTab = 'battle' | 'pvp' | 'leaderboard' | 'pvp-leaderboard' | 'history';
 
 const CAMERA_PRESET_BUTTONS: Array<{id: ArenaCameraPreset; label: string}> = [
   {id: 'chase', label: '3rd Person'},
@@ -93,6 +97,26 @@ const CAMERA_PRESET_BUTTONS: Array<{id: ArenaCameraPreset; label: string}> = [
 
 const ARENA_MODE_LIST: ArenaGameMode[] = ['practice', 'ranked', 'training', 'challenge'];
 const QUESTION_DIFFICULTIES: ArenaQuestionDifficulty[] = ['Easy', 'Medium', 'Hard'];
+
+function GadaIcon({className}: {className?: string}) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle cx="15.5" cy="7.5" r="4.5" fill="currentColor" fillOpacity="0.28" />
+      <path d="M12.5 5.2l3.8 3.8M14 3.5l4.5 4.5" />
+      <path d="M12 11L4.5 19.5" strokeWidth={2.6} />
+      <circle cx="4" cy="20" r="1.4" fill="currentColor" />
+    </svg>
+  );
+}
 
 function playArenaTone(kind: 'hit' | 'miss' | 'victory' | 'super' | 'jump', muted: boolean) {
   if (muted || typeof window === 'undefined') return;
@@ -168,6 +192,8 @@ export function ArenaPage({
   onOpenShop,
   onCoinsUpdated,
   onRefreshData,
+  onRequestArenaFullscreen,
+  onExitArenaFullscreen,
 }: ArenaPageProps) {
   const viewportRef = useRef<Arena3DViewportHandle | null>(null);
   const joystickBaseRef = useRef<HTMLDivElement | null>(null);
@@ -213,6 +239,7 @@ export function ArenaPage({
   const [logDrawerOpen, setLogDrawerOpen] = useState(false);
   const [show3DShowcaseInLobby, setShow3DShowcaseInLobby] = useState(false);
   const [immersiveBattle, setImmersiveBattle] = useState(false);
+  const [pvpBattleActive, setPvpBattleActive] = useState(false);
   const [rotateHintDismissed, setRotateHintDismissed] = useState(false);
 
   const [requestingChallenge, setRequestingChallenge] = useState(false);
@@ -236,33 +263,29 @@ export function ArenaPage({
   const answerSubmitLockRef = useRef(false);
   const superToastTimerRef = useRef<number | null>(null);
 
+  const exitFullscreenRef = useRef(onExitArenaFullscreen);
+  exitFullscreenRef.current = onExitArenaFullscreen;
+  const activeMatchRef = useRef<ArenaMatchPublic | null>(null);
+  activeMatchRef.current = activeMatch;
+
   useEffect(() => {
     return () => {
       if (superToastTimerRef.current !== null) {
         window.clearTimeout(superToastTimerRef.current);
       }
+      exitFullscreenRef.current?.();
     };
   }, []);
 
   useEffect(() => {
-    if (!activeMatch || activeMatch.status !== 'active') {
+    if (!activeMatch) {
       setImmersiveBattle(false);
     }
   }, [activeMatch]);
 
   useEffect(() => {
-    const onFsChange = () => {
-      if (!document.fullscreenElement) {
-        setImmersiveBattle(false);
-      }
-    };
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
-  }, []);
-
-  useEffect(() => {
     const isOverlayOpen = Boolean(
-      (activeMatch && activeMatch.status === 'active' && immersiveBattle) ||
+      (activeMatch && immersiveBattle) ||
         pendingSubjectPromptSlot ||
         activeMatch?.pendingChallenge ||
         challengeOutcome,
@@ -275,8 +298,29 @@ export function ArenaPage({
   }, [activeMatch, immersiveBattle, pendingSubjectPromptSlot, challengeOutcome]);
 
   const toggleFullscreenBattle = useCallback(() => {
-    setImmersiveBattle((prev) => !prev);
-  }, []);
+    setImmersiveBattle((prev) => {
+      const next = !prev;
+      if (next) {
+        onRequestArenaFullscreen?.();
+      } else {
+        onExitArenaFullscreen?.();
+      }
+      return next;
+    });
+  }, [onRequestArenaFullscreen, onExitArenaFullscreen]);
+
+  const exitBattleToLobby = useCallback(() => {
+    setLocalPaused(false);
+    setChallengeOutcome(null);
+    setPendingSubjectPromptSlot(null);
+    setSelectedOptionIdx(null);
+    setCameraDrawerOpen(false);
+    setLogDrawerOpen(false);
+    setSuperToast(null);
+    setActiveMatch(null);
+    setImmersiveBattle(false);
+    onExitArenaFullscreen?.();
+  }, [onExitArenaFullscreen]);
 
   const showSuperToast = useCallback((title: string, detail: string) => {
     if (superToastTimerRef.current !== null) {
@@ -340,6 +384,7 @@ export function ArenaPage({
       );
       if (arenaJson.activeMatch && arenaJson.activeMatch.status === 'active') {
         setActiveMatch(arenaJson.activeMatch);
+        setImmersiveBattle(true);
         setMatchSyncedAtMs(Date.now());
         setLocalTimeLeftSec(arenaJson.activeMatch.remainingSec);
         setCameraPreset('chase');
@@ -550,9 +595,13 @@ export function ArenaPage({
       };
       if (!res.ok || !data.match) {
         setError(data.error || 'Could not start Arena battle.');
+        if (!activeMatchRef.current) {
+          setImmersiveBattle(false);
+        }
         return;
       }
       setActiveMatch(data.match);
+      setImmersiveBattle(true);
       setMatchSyncedAtMs(Date.now());
       setLocalTimeLeftSec(data.match.remainingSec);
       setCameraPreset('intro');
@@ -562,96 +611,63 @@ export function ArenaPage({
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Network error starting Arena.');
+      if (!activeMatchRef.current) {
+        setImmersiveBattle(false);
+      }
     } finally {
       battleStartLockRef.current = false;
       setStartingBattle(false);
     }
   };
 
-  const executeAbilityCast = async (
-    matchSnapshot: ArenaMatchPublic,
-    slotId: string,
-  ): Promise<{ok: boolean; hit?: boolean; damageDealt?: number}> => {
-    if (castingLockRef.current) return {ok: false};
-    if (matchSnapshot.status !== 'active' || matchSnapshot.paused || localPaused) {
-      return {ok: false};
+  const getHeroAnimForSlot = (heroId: string, tier: ArenaAbilitySlot['tier']) => {
+    const isSuperpower = tier === 'epic' || tier === 'ultimate';
+    if (heroId === 'bhima') {
+      if (tier === 'basic') return 'attack_basic' as const;
+      if (tier === 'advanced' || tier === 'rare') return 'attack_super' as const;
+      if (tier === 'epic') return 'superpower_1' as const;
+      return 'superpower_2' as const;
     }
-    const slot = matchSnapshot.abilities.find((s) => s.slotId === slotId);
-    if (!slot || !slot.unlocked) return {ok: false};
-
-    const currentDist = viewportRef.current?.getDistance() ?? distanceMeters;
-    castingLockRef.current = true;
-    setCastingSlotId(slot.slotId);
-    setError(null);
-    try {
-      const token = await getIdToken();
-      const res = await fetch('/api/arena/cast', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          matchId: matchSnapshot.matchId,
-          slotId: slot.slotId,
-          distanceMeters: currentDist,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        hit?: boolean;
-        damageDealt?: number;
-        match?: ArenaMatchPublic;
-        arenaState?: ArenaStateResponse;
-        error?: string;
-      };
-      if (!res.ok || !data.match) {
-        setError(data.error || 'Could not unleash ability.');
-        return {ok: false};
-      }
-
-      const isSuper = slot.tier !== 'basic' && slot.tier !== 'advanced';
-      const playerAnim =
-        matchSnapshot.heroId === 'bhima'
-          ? slot.tier === 'basic'
-            ? 'attack_basic'
-            : slot.tier === 'advanced'
-              ? 'attack_super'
-              : slot.tier === 'rare'
-                ? 'superpower_1'
-                : 'superpower_2'
-          : isSuper
-            ? 'attack_super'
-            : 'attack_basic';
-      viewportRef.current?.triggerPlayerAnim(
-        playerAnim,
-        slot.vfxKind,
-        isSuper ? '#D97706' : '#38BDF8',
-      );
-      if (data.hit) {
-        viewportRef.current?.triggerOpponentAnim('hit');
-        playArenaTone(isSuper ? 'super' : 'hit', muted);
-      } else {
-        playArenaTone('miss', muted);
-      }
-
-      setActiveMatch(data.match);
-      setClockMs(Date.now());
-      if (data.arenaState) {
-        setArenaState(data.arenaState);
-        onCoinsUpdated(data.arenaState.coins);
-      }
-      if (data.match.status === 'victory') {
-        playArenaTone('victory', muted);
-      }
-      return {ok: true, hit: Boolean(data.hit), damageDealt: data.damageDealt ?? 0};
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Ability strike failed.');
-      return {ok: false};
-    } finally {
-      castingLockRef.current = false;
-      setCastingSlotId(null);
-    }
+    return isSuperpower || tier === 'rare' ? ('attack_super' as const) : ('attack_basic' as const);
   };
+
+  // Periodic server-side position & guard sync so hit detection & AI blocking never rely on client claims
+  useEffect(() => {
+    if (!activeMatch || activeMatch.status !== 'active' || effectivePaused) return;
+    let cancelled = false;
+    const interval = window.setInterval(() => {
+      if (cancelled) return;
+      const pos = viewportRef.current?.getPositions();
+      if (!pos) return;
+      const defending = viewportRef.current?.isPlayerDefending() ?? false;
+      void (async () => {
+        try {
+          const token = await getIdToken();
+          await fetch('/api/arena/sync', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              matchId: activeMatch.matchId,
+              hx: pos.hx,
+              hz: pos.hz,
+              ox: pos.ox,
+              oz: pos.oz,
+              defending,
+            }),
+          });
+        } catch {
+          // Non-fatal sync tick
+        }
+      })();
+    }, 600);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [activeMatch, effectivePaused]);
 
   const handleCastAbility = async (slot: ArenaAbilitySlot) => {
     if (
@@ -659,17 +675,40 @@ export function ArenaPage({
       activeMatch.status !== 'active' ||
       effectivePaused ||
       castingLockRef.current ||
-      challengeReqLockRef.current
+      challengeReqLockRef.current ||
+      requestingChallenge
     ) {
       return;
     }
 
-    if (!slot.unlocked) {
-      await handleRequestChallenge(slot.slotId);
+    const {onCooldown, exhausted, inRange, dynamicCdMs} = renderAbilityStatus(slot);
+    if (exhausted) {
+      setError(`${slot.name} has no uses left in this match.`);
+      return;
+    }
+    if (onCooldown) {
+      setError(`${slot.name} is cooling down (${(dynamicCdMs / 1000).toFixed(1)}s left).`);
+      return;
+    }
+    if (!inRange) {
+      viewportRef.current?.showDamagePopup('opponent', 'Out of Range!', 'miss');
+      playArenaTone('miss', muted);
+      setError(`Move closer for ${slot.name} (${distanceMeters.toFixed(1)}m / ${slot.rangeMeters.toFixed(1)}m range).`);
       return;
     }
 
-    await executeAbilityCast(activeMatch, slot.slotId);
+    // Phase 1: Play immediate wind-up animation so every tap feels crisp & responsive
+    const playerAnim = getHeroAnimForSlot(activeMatch.heroId, slot.tier);
+    const isSuper = Boolean(slot.isSuperpower);
+    viewportRef.current?.triggerPlayerAnim(
+      playerAnim,
+      undefined,
+      isSuper ? '#D97706' : '#38BDF8',
+      true,
+    );
+
+    // Phase 3: Every normal attack (20/30/40 HP) and Superpower (50 HP) automatically opens a subject question
+    await handleRequestChallenge(slot.slotId);
   };
 
   const handleAiAttackWindow = useCallback(
@@ -679,6 +718,7 @@ export function ArenaPage({
       }
       aiBusyRef.current = true;
       try {
+        const pos = viewportRef.current?.getPositions();
         const token = await getIdToken();
         const res = await fetch('/api/arena/ai-tick', {
           method: 'POST',
@@ -688,20 +728,33 @@ export function ArenaPage({
           },
           body: JSON.stringify({
             matchId: activeMatch.matchId,
-            blocking: playerDefending,
+            hx: pos?.hx,
+            hz: pos?.hz,
+            ox: pos?.ox,
+            oz: pos?.oz,
           }),
         });
         const data = (await res.json().catch(() => ({}))) as {
           struck?: boolean;
+          blocked?: boolean;
+          damageToHero?: number;
           match?: ArenaMatchPublic;
           arenaState?: ArenaStateResponse;
         };
         if (res.ok && data.match) {
           if (data.struck) {
             viewportRef.current?.triggerOpponentAnim('attack_basic', 'flame', '#F97316');
-            if (!playerDefending) {
+            const isBlocked = Boolean(data.blocked ?? playerDefending);
+            if (!isBlocked) {
               viewportRef.current?.triggerPlayerAnim('hit');
               viewportRef.current?.triggerScreenShake(0.2);
+            }
+            if ((data.damageToHero ?? 0) > 0) {
+              viewportRef.current?.showDamagePopup(
+                'hero',
+                isBlocked ? `BLOCKED -${data.damageToHero}` : `-${data.damageToHero} HP`,
+                isBlocked ? 'blocked' : 'damage',
+              );
             }
           }
           setActiveMatch(data.match);
@@ -720,7 +773,7 @@ export function ArenaPage({
   );
 
   const handleRequestChallenge = async (
-    slotId: 'rare' | 'epic' | 'ultimate' | string,
+    slotId: string,
     overrideSubject?: string,
   ) => {
     if (
@@ -746,6 +799,7 @@ export function ArenaPage({
     setSelectedOptionIdx(null);
     setRequestingChallenge(true);
     try {
+      const pos = viewportRef.current?.getPositions();
       const token = await getIdToken();
       const res = await fetch('/api/arena/challenge/request', {
         method: 'POST',
@@ -757,6 +811,10 @@ export function ArenaPage({
           matchId: activeMatch.matchId,
           slotId,
           subject: effectiveSubj,
+          hx: pos?.hx,
+          hz: pos?.hz,
+          ox: pos?.ox,
+          oz: pos?.oz,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as {
@@ -764,7 +822,7 @@ export function ArenaPage({
         error?: string;
       };
       if (!res.ok || !data.match) {
-        setError(data.error || 'Could not load Superpower challenge question.');
+        setError(data.error || 'Could not load battle question.');
         return;
       }
       setActiveMatch(data.match);
@@ -816,44 +874,63 @@ export function ArenaPage({
 
       setActiveMatch(data.match);
       setClockMs(Date.now());
+      setMatchSyncedAtMs(Date.now());
       if (data.arenaState) {
         setArenaState(data.arenaState);
         onCoinsUpdated(data.arenaState.coins);
       }
 
+      const targetSlot = data.match.abilities.find((s) => s.slotId === data.outcome!.slotId);
       if (data.outcome.isCorrect) {
-        // Correct answer: immediately dismiss modal, auto-unleash if within strike range (without wasting limited uses out of range), and show explanation banner
         setChallengeOutcome(null);
         setSelectedOptionIdx(null);
-        const unlockedSlot = data.match.abilities.find(
-          (s) => s.slotId === data.outcome!.slotId,
-        );
-        const currentDist = viewportRef.current?.getDistance() ?? distanceMeters;
-        const canAutoCast =
-          unlockedSlot && currentDist <= unlockedSlot.rangeMeters + 1.5;
 
-        if (canAutoCast) {
-          const castRes = await executeAbilityCast(data.match, data.outcome.slotId);
-          if (castRes.ok && castRes.hit) {
+        if (targetSlot) {
+          const playerAnim = getHeroAnimForSlot(data.match.heroId, targetSlot.tier);
+          const isSuper = Boolean(targetSlot.isSuperpower);
+          viewportRef.current?.triggerPlayerAnim(
+            playerAnim,
+            targetSlot.vfxKind,
+            isSuper ? '#D97706' : data.match.heroId === 'bhima' ? '#F59E0B' : '#38BDF8',
+            true,
+          );
+          if (data.outcome.hit && (data.outcome.damageDealt ?? 0) > 0) {
+            const impactDelayMs =
+              playerAnim === 'superpower_2'
+                ? 600
+                : playerAnim === 'superpower_1'
+                  ? 520
+                  : playerAnim === 'attack_super'
+                    ? 380
+                    : 260;
+            window.setTimeout(() => {
+              viewportRef.current?.triggerOpponentAnim('hit');
+              viewportRef.current?.showDamagePopup(
+                'opponent',
+                `-${data.outcome!.damageDealt} HP`,
+                isSuper ? 'super' : 'damage',
+              );
+              playArenaTone(isSuper ? 'super' : 'hit', muted);
+            }, impactDelayMs);
             showSuperToast(
-              `${data.outcome.abilityName} Unleashed! (-${castRes.damageDealt ?? 0} HP · +${data.outcome.arenaXpEarned} XP)`,
+              `${data.outcome.abilityName} Hit! (-${data.outcome.damageDealt} HP · +${data.outcome.arenaXpEarned} XP)`,
               data.outcome.explanation,
             );
           } else {
+            viewportRef.current?.showDamagePopup('opponent', 'Out of Range', 'miss');
+            playArenaTone('miss', muted);
             showSuperToast(
-              `${data.outcome.abilityName} Unlocked! (+${data.outcome.arenaXpEarned} XP)`,
+              `${data.outcome.abilityName} — Out of Range`,
               data.outcome.explanation,
             );
           }
-        } else {
-          playArenaTone('super', muted);
-          showSuperToast(
-            `${data.outcome.abilityName} Unlocked! (+${data.outcome.arenaXpEarned} XP)`,
-            `${data.outcome.explanation} Move within ${unlockedSlot?.rangeMeters ?? 10.5}m and tap ${data.outcome.abilityName} to strike!`,
-          );
+        }
+        if (data.match.status === 'victory') {
+          playArenaTone('victory', muted);
         }
       } else {
-        // Incorrect answer: keep Super Power locked and show feedback/explanation without activating power
+        // Confirmed rule: Wrong answer cancels the attack completely (0 damage) + short recovery cooldown
+        viewportRef.current?.showDamagePopup('opponent', 'CANCELLED (0)', 'cancel');
         setChallengeOutcome(data.outcome);
         playArenaTone('miss', muted);
       }
@@ -892,7 +969,7 @@ export function ArenaPage({
   const handleForfeitMatch = async () => {
     setLocalPaused(false);
     if (!activeMatch || activeMatch.status !== 'active') {
-      setActiveMatch(null);
+      exitBattleToLobby();
       return;
     }
     try {
@@ -916,10 +993,10 @@ export function ArenaPage({
           onCoinsUpdated(data.arenaState.coins);
         }
       } else {
-        setActiveMatch(null);
+        exitBattleToLobby();
       }
     } catch {
-      setActiveMatch(null);
+      exitBattleToLobby();
     }
   };
 
@@ -978,6 +1055,12 @@ export function ArenaPage({
           if (vals.length >= 4 && Math.abs(vals[1] - 1) < 0.05 && Math.abs(vals[2] + 1) < 0.05) {
             const localX = dy;
             const localY = -dx;
+            dx = localX;
+            dy = localY;
+          } else if (vals.length >= 4 && Math.abs(vals[1] + 1) < 0.05 && Math.abs(vals[2] - 1) < 0.05) {
+            // -90deg counter-clockwise rotation: matrix(0, -1, 1, 0, ...) -> localX = -screenY, localY = screenX
+            const localX = -dy;
+            const localY = dx;
             dx = localX;
             dy = localY;
           }
@@ -1082,10 +1165,17 @@ export function ArenaPage({
 
   const basicSlot = activeMatch?.abilities[0] ?? null;
   const secondarySlots = activeMatch ? activeMatch.abilities.slice(1) : [];
+  const isImmersiveActive = Boolean((activeMatch && immersiveBattle) || pvpBattleActive);
 
   return (
-    <div className="min-h-screen bg-[#060D1E] text-slate-100">
-      {/* Sticky Top Game Navigation Header */}
+    <div
+      className={cn(
+        'bg-[#060D1E] text-slate-100',
+        isImmersiveActive ? 'h-full w-full overflow-hidden' : 'min-h-screen',
+      )}
+    >
+      {/* Sticky Top Game Navigation Header — hidden during full-screen battle & results */}
+      {!isImmersiveActive ? (
       <header className="sticky top-0 z-30 border-b border-amber-500/30 bg-[#0A142D]">
         <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 px-3 py-2.5 sm:px-5">
           <div className="flex items-center gap-2.5">
@@ -1162,11 +1252,13 @@ export function ArenaPage({
         </div>
 
         {/* Sub-Tabs */}
-        <div className="mx-auto flex max-w-7xl items-center gap-2 border-t border-slate-800 px-3 py-2 sm:px-5">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center gap-2 border-t border-slate-800 px-3 py-2 sm:px-5">
           {(
             [
               {id: 'battle', label: '3D Coliseum Battle', icon: Swords},
-              {id: 'leaderboard', label: 'Arena Leaderboard', icon: Trophy},
+              {id: 'pvp', label: 'Online PvP', icon: Globe},
+              {id: 'leaderboard', label: 'AI Arena Ladder', icon: Trophy},
+              {id: 'pvp-leaderboard', label: 'PvP Leaderboard', icon: Crown},
               {id: 'history', label: 'Battle History', icon: History},
             ] as const
           ).map(({id, label, icon: Icon}) => (
@@ -1187,10 +1279,24 @@ export function ArenaPage({
           ))}
         </div>
       </header>
+      ) : null}
 
-      <main className="mx-auto max-w-7xl px-2.5 py-3 sm:px-5 sm:py-4">
+      <main
+        className={cn(
+          isImmersiveActive
+            ? 'm-0 h-full w-full max-w-none overflow-hidden p-0'
+            : 'mx-auto max-w-7xl px-2.5 py-3 sm:px-5 sm:py-4',
+        )}
+      >
         {error ? (
-          <div className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-rose-500/60 bg-rose-950/90 px-4 py-2.5 text-xs font-semibold text-rose-100">
+          <div
+            className={cn(
+              'flex items-center justify-between gap-3 rounded-xl border border-rose-500/60 bg-rose-950/95 px-4 py-2 text-xs font-semibold text-rose-100',
+              isImmersiveActive
+                ? 'fixed top-14 left-1/2 z-50 w-[calc(100%-1.5rem)] max-w-md -translate-x-1/2 shadow-2xl'
+                : 'mb-3 py-2.5',
+            )}
+          >
             <span>{error}</span>
             <button
               type="button"
@@ -1208,18 +1314,14 @@ export function ArenaPage({
             <p className="mt-3 text-sm font-bold text-amber-200">Loading Fight Arena...</p>
           </div>
         ) : tab === 'battle' ? (
-          <div className="space-y-4">
+          <div className={isImmersiveActive ? 'h-full w-full' : 'space-y-4'}>
             {/* LIVE 3D COLISEUM ARENA STAGE */}
             <section
-              data-arena-immersive={
-                activeMatch && activeMatch.status === 'active' && immersiveBattle
-                  ? 'true'
-                  : 'false'
-              }
+              data-arena-immersive={isImmersiveActive ? 'true' : 'false'}
               className={cn(
                 'overflow-hidden bg-[#091229]',
-                activeMatch && activeMatch.status === 'active' && immersiveBattle
-                  ? 'fixed inset-0 z-50 flex h-full w-full flex-col rounded-none border-0'
+                isImmersiveActive
+                  ? 'fixed inset-0 z-40 m-0 flex h-full w-full flex-col rounded-none border-0 p-0'
                   : 'relative rounded-2xl border border-amber-500/45',
               )}
             >
@@ -1259,9 +1361,9 @@ export function ArenaPage({
               {/* 3D Canvas Viewport + Authentic MOBA Gameplay HUD */}
               <div
                 className={cn(
-                  'relative w-full',
-                  activeMatch && activeMatch.status === 'active' && immersiveBattle
-                    ? 'h-[100dvh] flex-1'
+                  'relative w-full overflow-hidden',
+                  isImmersiveActive
+                    ? 'h-full w-full min-h-0 flex-1'
                     : activeMatch
                       ? 'h-[calc(100dvh-132px)] min-h-[380px] sm:h-[580px] lg:h-[640px]'
                       : 'h-[360px] sm:h-[440px] lg:h-[480px]',
@@ -1297,6 +1399,7 @@ export function ArenaPage({
                     heroLevel={studentLevel}
                     opponentId={activeOpponentId}
                     opponentName={activeOpponentCfg?.name ?? 'AI Guardian'}
+                    opponentStage={activeOpponentId === 'ai-vedic-automaton' ? 1 : 2}
                     opponentHp={activeMatch?.opponentHp ?? HERO_HP_INVARIANT}
                     matchStatus={viewportMatchStatus}
                     paused={effectivePaused}
@@ -1347,10 +1450,10 @@ export function ArenaPage({
                     ) : null}
 
                     {/* 1. TOP MOBA HUD BAR: Left Player Plate | Center Score+Timer | Right Opponent + Pause */}
-                    <div className="pointer-events-none absolute top-2 right-2 left-2 z-20 flex flex-wrap items-start justify-between gap-2 sm:top-3 sm:right-3 sm:left-3">
+                    <div className="pointer-events-none absolute top-1.5 right-2 left-2 z-20 flex flex-nowrap items-start justify-between gap-1.5 sm:top-2.5 sm:right-3 sm:left-3 sm:gap-2">
                       {/* TOP-LEFT: Bot_ brain Logo Crest + Player Circular Portrait + Lv + Green 200/200 HP */}
-                      <div className="pointer-events-auto flex items-center gap-2 rounded-2xl border border-amber-400/50 bg-[#081124]/92 px-2 py-1.5 shadow-xl">
-                        <div className="hidden flex-col items-center border-r border-amber-400/25 pr-2 sm:flex">
+                      <div className="pointer-events-auto flex min-w-0 items-center gap-1.5 rounded-xl border border-amber-400/50 bg-[#081124]/92 px-1.5 py-1 shadow-xl sm:gap-2 sm:rounded-2xl sm:px-2 sm:py-1.5">
+                        <div className="hidden flex-col items-center border-r border-amber-400/25 pr-2 md:flex">
                           <span className="text-[10px] font-black tracking-wide text-amber-300">
                             Bot_ brain
                           </span>
@@ -1358,19 +1461,19 @@ export function ArenaPage({
                             FIGHT ARENA
                           </span>
                         </div>
-                        <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-full border-2 border-sky-400 bg-[#0D1A37] sm:h-11 sm:w-11">
+                        <div className="relative h-8 w-8 shrink-0 overflow-hidden rounded-full border-2 border-sky-400 bg-[#0D1A37] sm:h-10 sm:w-10">
                           <img
                             src={activeHeroCfg.frontImage}
                             alt={activeHeroCfg.name}
                             className="h-full w-full object-cover object-top"
                           />
                         </div>
-                        <div className="min-w-[105px] sm:min-w-[140px]">
-                          <div className="flex items-center justify-between text-[10px] font-extrabold text-white">
+                        <div className="min-w-[84px] sm:min-w-[132px]">
+                          <div className="flex items-center justify-between text-[9px] font-extrabold text-white sm:text-[10px]">
                             <span className="truncate">{activeHeroCfg.name}</span>
                             <span className="ml-1 text-sky-300 tabular-nums">Lv.{studentLevel}</span>
                           </div>
-                          <div className="relative mt-1 h-4 w-full overflow-hidden rounded-md border border-emerald-300/40 bg-slate-900">
+                          <div className="relative mt-0.5 h-3.5 w-full overflow-hidden rounded-md border border-emerald-300/40 bg-slate-900 sm:mt-1 sm:h-4">
                             <div
                               className="h-full bg-gradient-to-r from-emerald-500 to-lime-400 transition-all duration-200"
                               style={{
@@ -1380,7 +1483,7 @@ export function ArenaPage({
                                 )}%`,
                               }}
                             />
-                            <span className="absolute inset-0 flex items-center justify-center text-[10px] font-black text-white drop-shadow tabular-nums">
+                            <span className="absolute inset-0 flex items-center justify-center text-[9px] font-black text-white drop-shadow tabular-nums sm:text-[10px]">
                               {activeMatch.heroHp} / {HERO_HP_INVARIANT}
                             </span>
                           </div>
@@ -1388,26 +1491,26 @@ export function ArenaPage({
                       </div>
 
                       {/* TOP-CENTER: Score | Countdown Timer | Score */}
-                      <div className="pointer-events-auto flex items-center overflow-hidden rounded-xl border border-amber-400/60 bg-[#081124]/94 shadow-xl tabular-nums">
-                        <span className="bg-sky-700/80 px-2.5 py-1.5 text-xs font-black text-white sm:px-3 sm:text-sm">
+                      <div className="pointer-events-auto flex shrink-0 items-center overflow-hidden rounded-xl border border-amber-400/60 bg-[#081124]/94 shadow-xl tabular-nums">
+                        <span className="bg-sky-700/80 px-2 py-1 text-[11px] font-black text-white sm:px-3 sm:py-1.5 sm:text-sm">
                           {playerScore}
                         </span>
-                        <span className="px-3 py-1.5 text-xs font-black text-amber-300 sm:px-4 sm:text-sm">
+                        <span className="px-2.5 py-1 text-[11px] font-black text-amber-300 sm:px-4 sm:py-1.5 sm:text-sm">
                           {timerDisplay}
                         </span>
-                        <span className="bg-rose-700/80 px-2.5 py-1.5 text-xs font-black text-white sm:px-3 sm:text-sm">
+                        <span className="bg-rose-700/80 px-2 py-1 text-[11px] font-black text-white sm:px-3 sm:py-1.5 sm:text-sm">
                           {opponentScore}
                         </span>
                       </div>
 
                       {/* TOP-RIGHT: Opponent Red 200/200 HP + Coins + Pause Button */}
-                      <div className="pointer-events-auto flex items-center gap-2 rounded-2xl border border-rose-400/50 bg-[#081124]/92 px-2 py-1.5 shadow-xl">
-                        <div className="min-w-[105px] sm:min-w-[140px]">
-                          <div className="flex items-center justify-between text-[10px] font-extrabold text-white">
+                      <div className="pointer-events-auto flex min-w-0 items-center gap-1.5 rounded-xl border border-rose-400/50 bg-[#081124]/92 px-1.5 py-1 shadow-xl sm:gap-2 sm:rounded-2xl sm:px-2 sm:py-1.5">
+                        <div className="min-w-[84px] sm:min-w-[132px]">
+                          <div className="flex items-center justify-between text-[9px] font-extrabold text-white sm:text-[10px]">
                             <span className="text-rose-300">AI</span>
                             <span className="truncate pl-1">{activeMatch.opponentName}</span>
                           </div>
-                          <div className="relative mt-1 h-4 w-full overflow-hidden rounded-md border border-rose-400/40 bg-slate-900">
+                          <div className="relative mt-0.5 h-3.5 w-full overflow-hidden rounded-md border border-rose-400/40 bg-slate-900 sm:mt-1 sm:h-4">
                             <div
                               className="h-full bg-gradient-to-r from-rose-600 to-orange-500 transition-all duration-200"
                               style={{
@@ -1417,12 +1520,12 @@ export function ArenaPage({
                                 )}%`,
                               }}
                             />
-                            <span className="absolute inset-0 flex items-center justify-center text-[10px] font-black text-white drop-shadow tabular-nums">
+                            <span className="absolute inset-0 flex items-center justify-center text-[9px] font-black text-white drop-shadow tabular-nums sm:text-[10px]">
                               {activeMatch.opponentHp} / {HERO_HP_INVARIANT}
                             </span>
                           </div>
                         </div>
-                        <span className="hidden items-center gap-1 rounded-lg border border-amber-400/40 bg-[#122146] px-2 py-1 text-[11px] font-extrabold text-amber-300 tabular-nums sm:inline-flex">
+                        <span className="hidden items-center gap-1 rounded-lg border border-amber-400/40 bg-[#122146] px-2 py-1 text-[11px] font-extrabold text-amber-300 tabular-nums md:inline-flex">
                           <Coins className="h-3.5 w-3.5" />
                           {arenaState?.coins ?? 0}
                         </span>
@@ -1430,19 +1533,19 @@ export function ArenaPage({
                           type="button"
                           onClick={() => setLocalPaused((p) => !p)}
                           aria-label={effectivePaused ? 'Resume Battle' : 'Pause Battle'}
-                          className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 border-amber-400/75 bg-[#122146] text-amber-200 hover:bg-[#1B2F61]"
+                          className="flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full border-2 border-amber-400/75 bg-[#122146] text-amber-200 hover:bg-[#1B2F61] sm:h-10 sm:w-10"
                         >
-                          {effectivePaused ? <Play className="h-4 w-4" /> : <Pause className="h-4 w-4" />}
+                          {effectivePaused ? <Play className="h-3.5 w-3.5 sm:h-4 sm:w-4" /> : <Pause className="h-3.5 w-3.5 sm:h-4 sm:w-4" />}
                         </button>
                       </div>
                     </div>
 
                     {/* 2. UPPER-LEFT CLUSTER: Live SVG Tactical Mini-Map + Camera Gear + Mode/Objective Box */}
-                    <div className="pointer-events-none absolute top-18 left-2 z-20 flex flex-col gap-2 sm:top-20 sm:left-3">
-                      <div className="flex items-start gap-2">
+                    <div className="pointer-events-none absolute top-14 left-2 z-20 flex flex-col gap-1.5 sm:top-18 sm:left-3 sm:gap-2">
+                      <div className="flex items-start gap-1.5 sm:gap-2">
                         {/* Live Circular Arena Tactical Mini-Map */}
                         <div
-                          className="pointer-events-auto relative h-20 w-20 overflow-hidden rounded-xl border-2 border-amber-400/60 bg-[#0A1328]/92 p-1 shadow-xl sm:h-24 sm:w-24"
+                          className="pointer-events-auto relative h-14 w-14 overflow-hidden rounded-xl border-2 border-amber-400/60 bg-[#0A1328]/92 p-0.5 shadow-xl sm:h-20 sm:w-20 sm:p-1"
                           aria-label="Live Arena Mini-Map"
                         >
                           <svg viewBox="-1.15 -1.15 2.3 2.3" className="h-full w-full">
@@ -1491,8 +1594,8 @@ export function ArenaPage({
                         </div>
 
                         {/* Settings Gear + Perspective Switch (3rd / 1st) + Phone Motion + Fullscreen */}
-                        <div className="pointer-events-auto flex flex-col gap-1.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
+                        <div className="pointer-events-auto flex flex-col gap-1 sm:gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1 sm:gap-1.5">
                             <button
                               type="button"
                               onClick={() => {
@@ -1505,7 +1608,7 @@ export function ArenaPage({
                                   : 'Switch to First-Person Camera'
                               }
                               className={cn(
-                                'flex h-10 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-[10px] font-extrabold shadow-lg transition',
+                                'flex h-8 cursor-pointer items-center gap-1 rounded-full border px-2 text-[9px] font-extrabold shadow-lg transition sm:h-9 sm:px-2.5 sm:text-[10px]',
                                 cameraPreset === 'firstPerson'
                                   ? 'border-sky-300 bg-sky-500/92 text-slate-950'
                                   : 'border-amber-400/75 bg-[#081124]/92 text-amber-200 hover:bg-[#14234A]',
@@ -1523,21 +1626,21 @@ export function ArenaPage({
                               onClick={toggleFullscreenBattle}
                               aria-label={immersiveBattle ? 'Exit Fullscreen Arena' : 'Enter Fullscreen Arena'}
                               title={immersiveBattle ? 'Exit Fullscreen' : 'Fullscreen Landscape'}
-                              className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-slate-500/80 bg-[#081124]/92 text-slate-100 shadow-lg hover:border-amber-400"
+                              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-slate-500/80 bg-[#081124]/92 text-slate-100 shadow-lg hover:border-amber-400 sm:h-9 sm:w-9"
                             >
                               {immersiveBattle ? (
-                                <Minimize2 className="h-4 w-4" />
+                                <Minimize2 className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                               ) : (
-                                <Maximize2 className="h-4 w-4" />
+                                <Maximize2 className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                               )}
                             </button>
                             <button
                               type="button"
                               onClick={() => setCameraDrawerOpen((o) => !o)}
                               aria-label="Camera View Options"
-                              className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-amber-400/60 bg-[#081124]/92 text-amber-300 shadow-lg hover:bg-[#14234A]"
+                              className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-amber-400/60 bg-[#081124]/92 text-amber-300 shadow-lg hover:bg-[#14234A] sm:h-9 sm:w-9"
                             >
-                              <Settings className="h-4 w-4" />
+                              <Settings className="h-3.5 w-3.5 sm:h-4 sm:w-4" />
                             </button>
                             <button
                               type="button"
@@ -1559,7 +1662,7 @@ export function ArenaPage({
                                       : 'Enable Phone Motion Camera'
                               }
                               className={cn(
-                                'flex h-10 cursor-pointer items-center gap-1 rounded-full border px-2.5 text-[10px] font-extrabold shadow-lg transition',
+                                'flex h-8 cursor-pointer items-center gap-1 rounded-full border px-2 text-[9px] font-extrabold shadow-lg transition sm:h-9 sm:px-2.5 sm:text-[10px]',
                                 motionStatus === 'active'
                                   ? 'border-emerald-400 bg-emerald-500/90 text-slate-950'
                                   : motionStatus === 'probing'
@@ -1568,7 +1671,7 @@ export function ArenaPage({
                               )}
                             >
                               <Compass className="h-3.5 w-3.5" />
-                              <span className="hidden sm:inline">
+                              <span className="hidden lg:inline">
                                 {motionStatus === 'active'
                                   ? 'Motion ON'
                                   : motionStatus === 'probing'
@@ -1586,14 +1689,14 @@ export function ArenaPage({
                                 onClick={() => viewportRef.current?.recalibrateMotionCamera()}
                                 aria-label="Recalibrate Neutral Phone Angle"
                                 title="Recalibrate Neutral Phone Angle"
-                                className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full border border-sky-400/70 bg-[#081124]/92 text-sky-200 shadow-lg hover:bg-[#14234A]"
+                                className="flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-sky-400/70 bg-[#081124]/92 text-sky-200 shadow-lg hover:bg-[#14234A] sm:h-9 sm:w-9"
                               >
                                 <RotateCcw className="h-3.5 w-3.5" />
                               </button>
                             ) : null}
                           </div>
                           {cameraDrawerOpen ? (
-                            <div className="flex flex-col gap-1 rounded-xl border border-amber-400/50 bg-[#081124]/96 p-2 shadow-xl">
+                            <div className="flex max-h-[55vh] flex-col gap-1 overflow-y-auto rounded-xl border border-amber-400/50 bg-[#081124]/96 p-2 shadow-xl">
                               {CAMERA_PRESET_BUTTONS.map((cam) => (
                                 <button
                                   key={cam.id}
@@ -1655,10 +1758,10 @@ export function ArenaPage({
                         type="button"
                         onClick={() => void handleRequestChallenge(nextLockedSuperpower.slotId)}
                         disabled={requestingChallenge}
-                        className="absolute top-20 right-2 z-20 flex max-w-[210px] cursor-pointer items-center gap-2 rounded-xl border-2 border-amber-400 bg-[#1B1308]/95 px-2.5 py-2 text-left shadow-xl transition hover:border-yellow-300 sm:top-22 sm:right-3 sm:max-w-[260px]"
+                        className="absolute top-14 right-2 z-20 flex max-w-[185px] cursor-pointer items-center gap-1.5 rounded-xl border-2 border-amber-400 bg-[#1B1308]/95 px-2 py-1.5 text-left shadow-xl transition hover:border-yellow-300 sm:top-18 sm:right-3 sm:max-w-[240px] sm:gap-2 sm:px-2.5 sm:py-2"
                       >
-                        <AlertCircle className="h-5 w-5 shrink-0 text-amber-400" />
-                        <div className="text-[10px] leading-tight font-bold text-amber-100 sm:text-[11px]">
+                        <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 sm:h-5 sm:w-5" />
+                        <div className="text-[9px] leading-tight font-bold text-amber-100 sm:text-[11px]">
                           Answer the question to unlock{' '}
                           <span className="text-amber-300">{nextLockedSuperpower.name}</span>!
                         </div>
@@ -1666,12 +1769,12 @@ export function ArenaPage({
                     ) : null}
 
                     {/* 4. BOTTOM-LEFT: Virtual Directional Movement Joystick + Log/Guard */}
-                    <div className="absolute bottom-3 left-2.5 z-20 flex items-end gap-2 sm:left-3 sm:gap-3">
+                    <div className="absolute bottom-2 left-2 z-20 flex items-end gap-1.5 sm:bottom-3 sm:left-3 sm:gap-2.5">
                       <button
                         type="button"
                         onClick={() => setLogDrawerOpen((o) => !o)}
                         aria-label="Toggle Combat Log"
-                        className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-full border border-slate-500/70 bg-[#081124]/92 text-slate-200 shadow-lg hover:border-amber-400"
+                        className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-slate-500/70 bg-[#081124]/92 text-slate-200 shadow-lg hover:border-amber-400 sm:h-11 sm:w-11"
                       >
                         <MessageSquare className="h-4 w-4" />
                       </button>
@@ -1694,7 +1797,7 @@ export function ArenaPage({
                           }
                         }}
                         onPointerCancel={resetJoystick}
-                        className="relative flex h-24 w-24 touch-none select-none items-center justify-center rounded-full border-2 border-sky-300/70 bg-[#081124]/88 shadow-2xl sm:h-28 sm:w-28"
+                        className="relative flex h-20 w-20 touch-none select-none items-center justify-center rounded-full border-2 border-sky-300/70 bg-[#081124]/88 shadow-2xl sm:h-24 sm:w-24 lg:h-28 lg:w-28"
                         aria-label="Movement Joystick"
                       >
                         {/* N/E/S/W Reference Direction Ticks */}
@@ -1702,10 +1805,10 @@ export function ArenaPage({
                         <span className="pointer-events-none absolute bottom-1 text-[9px] font-black text-sky-200/70">▼</span>
                         <span className="pointer-events-none absolute left-1.5 text-[9px] font-black text-sky-200/70">◀</span>
                         <span className="pointer-events-none absolute right-1.5 text-[9px] font-black text-sky-200/70">▶</span>
-                        <div className="pointer-events-none h-10 w-10 rounded-full border border-sky-400/40" />
+                        <div className="pointer-events-none h-8 w-8 rounded-full border border-sky-400/40 sm:h-10 sm:w-10" />
                         <div
                           ref={joystickKnobRef}
-                          className="pointer-events-none absolute h-10 w-10 rounded-full border-2 border-sky-200 bg-sky-500/85 shadow-lg"
+                          className="pointer-events-none absolute h-8 w-8 rounded-full border-2 border-sky-200 bg-sky-500/85 shadow-lg sm:h-10 sm:w-10"
                         />
                       </div>
 
@@ -1752,50 +1855,24 @@ export function ArenaPage({
                       </div>
                     ) : null}
 
-                    {/* 5. BOTTOM-CENTER: "Unlock Superpower" Button */}
+                    {/* 5. BOTTOM-CENTER: Subject Question Rule Hint */}
                     <div className="pointer-events-none absolute right-0 bottom-3 left-0 z-10 hidden justify-center md:flex">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (nextLockedSuperpower) {
-                            void handleRequestChallenge(nextLockedSuperpower.slotId);
-                          } else {
-                            setLocalPaused(true);
-                          }
-                        }}
-                        className="pointer-events-auto inline-flex min-h-[44px] cursor-pointer items-center gap-2 rounded-xl border-2 border-amber-400/75 bg-[#121629]/95 px-4 py-2 text-xs font-extrabold text-amber-100 shadow-2xl hover:border-amber-300"
-                      >
-                        <BookOpen className="h-4 w-4 text-amber-300" />
+                      <div className="inline-flex min-h-[38px] items-center gap-2 rounded-xl border border-amber-400/55 bg-[#121629]/92 px-3.5 py-1.5 text-[11px] font-bold text-amber-100 shadow-xl">
+                        <BookOpen className="h-3.5 w-3.5 text-amber-300" />
                         <span>
-                          {nextLockedSuperpower
-                            ? `Unlock Superpower (${activeMatch.subject} · ${activeMatch.questionDifficulty})`
-                            : `${activeMatch.subject} Superpowers Unlocked`}
+                          Every Strike ({activeMatch.subject} · {activeMatch.questionDifficulty}) triggers a Question · Normal 20/30/40 HP · Super 50 HP
                         </span>
-                        <ChevronRight className="h-4 w-4 text-amber-300" />
-                      </button>
+                      </div>
                     </div>
 
-                    {/* 6. BOTTOM-RIGHT MOBA ACTION ARC: Superpower Unlock Orb + 4 Abilities + Primary Sword Attack + Jump */}
-                    <div className="absolute right-2.5 bottom-3 z-20 flex flex-col items-end gap-2 sm:right-3">
-                      {/* Superpower Lock / Ultimate Quick Trigger above arc */}
-                      {nextLockedSuperpower ? (
-                        <button
-                          type="button"
-                          onClick={() => void handleRequestChallenge(nextLockedSuperpower.slotId)}
-                          disabled={requestingChallenge}
-                          className="flex min-h-[44px] cursor-pointer items-center gap-1.5 rounded-full border-2 border-purple-400 bg-[#1B1038]/96 px-3 py-1.5 text-[11px] font-extrabold text-purple-100 shadow-xl hover:border-amber-300"
-                        >
-                          <Lock className="h-4 w-4 text-amber-300" />
-                          <span>Unlock Superpower</span>
-                        </button>
-                      ) : null}
-
-                      {/* 4 Radial Ability Buttons */}
-                      <div className="flex flex-wrap items-end justify-end gap-1.5 sm:gap-2">
-                        {secondarySlots.map((slot, idx) => {
-                          const {dynamicCdMs, onCooldown, exhausted, locked, inRange} =
+                    {/* 6. BOTTOM-RIGHT MOBA ACTION ARC: 20/30/40 HP Attacks + 50 HP Superpowers + Dedicated Gada Attack for Bhima + Jump */}
+                    <div className="absolute right-2 bottom-2 z-20 flex flex-col items-end gap-1 sm:right-3 sm:bottom-3 sm:gap-2">
+                      {/* 4 Radial Ability Buttons (30 HP, 40 HP, 50 HP Super 1, 50 HP Super 2) */}
+                      <div className="flex flex-nowrap items-end justify-end gap-1 sm:flex-wrap sm:gap-1.5 lg:gap-2">
+                        {secondarySlots.map((slot) => {
+                          const {dynamicCdMs, onCooldown, exhausted, inRange} =
                             renderAbilityStatus(slot);
-                          const isUlt = slot.tier === 'ultimate';
+                          const isSuper = Boolean(slot.isSuperpower);
                           const usesLeft =
                             slot.maxUses !== null ? Math.max(0, slot.maxUses - slot.usesUsed) : null;
                           return (
@@ -1806,41 +1883,36 @@ export function ArenaPage({
                                 Boolean(castingSlotId) ||
                                 requestingChallenge ||
                                 effectivePaused ||
-                                (!locked && (onCooldown || exhausted))
+                                onCooldown ||
+                                exhausted
                               }
                               onClick={() => void handleCastAbility(slot)}
-                              title={`${slot.name} (${slot.damage} HP${usesLeft !== null ? ` · ${usesLeft} left` : ''}${!inRange && !locked ? ' · Out of range' : ''})`}
+                              title={`${slot.name} (${slot.damage} HP${usesLeft !== null ? ` · ${usesLeft} left` : ''}${!inRange ? ' · Move closer' : ''})`}
                               className={cn(
-                                'relative flex h-13 w-13 cursor-pointer flex-col items-center justify-center rounded-full border-2 text-center shadow-xl transition sm:h-15 sm:w-15',
-                                locked
-                                  ? 'border-amber-400 bg-[#22163B]/95 text-amber-200 hover:border-yellow-300'
-                                  : exhausted || onCooldown
-                                    ? 'cursor-not-allowed border-slate-600 bg-[#0A1326]/92 text-slate-400'
-                                    : !inRange
-                                      ? 'border-orange-400/80 bg-[#1B182E]/95 text-orange-100'
-                                      : isUlt
-                                        ? 'border-yellow-400 bg-[#3B1E08]/95 text-amber-100 hover:brightness-110'
-                                        : 'border-sky-400 bg-[#0E224A]/95 text-sky-100 hover:border-sky-300',
+                                'relative flex h-11 w-11 cursor-pointer flex-col items-center justify-center rounded-full border-2 text-center shadow-xl transition active:scale-95 sm:h-13 sm:w-13 lg:h-14 lg:w-14',
+                                exhausted || onCooldown
+                                  ? 'cursor-not-allowed border-slate-600 bg-[#0A1326]/92 text-slate-400'
+                                  : !inRange
+                                    ? 'border-orange-400/80 bg-[#1B182E]/95 text-orange-100'
+                                    : isSuper
+                                      ? 'border-yellow-400 bg-[#3B1E08]/95 text-amber-100 hover:brightness-110'
+                                      : 'border-sky-400 bg-[#0E224A]/95 text-sky-100 hover:border-sky-300',
                               )}
                             >
-                              {locked ? (
-                                <Lock className="h-4 w-4 text-amber-300" />
-                              ) : (
-                                <Sparkles className="h-4 w-4 text-amber-300" />
-                              )}
-                              <span className="mt-0.5 max-w-[48px] truncate text-[8px] font-black leading-none">
+                              <Sparkles className={cn('h-3.5 w-3.5 sm:h-4 sm:w-4', isSuper ? 'text-yellow-300' : 'text-sky-300')} />
+                              <span className="mt-0.5 max-w-[42px] truncate text-[7px] font-black leading-none sm:max-w-[48px] sm:text-[8px]">
                                 {onCooldown
-                                  ? `${(dynamicCdMs / 1000).toFixed(0)}s`
+                                  ? `${(dynamicCdMs / 1000).toFixed(1)}s`
                                   : exhausted
                                     ? '0 Left'
-                                    : isUlt
+                                    : isSuper
                                       ? 'SUPER'
-                                      : `Ab.${idx + 1}`}
+                                      : slot.name.split(' ')[0]}
                               </span>
-                              <span className="text-[8px] font-bold text-amber-300 leading-none tabular-nums">
+                              <span className="text-[7px] font-bold text-amber-300 leading-none tabular-nums sm:text-[8px]">
                                 {slot.damage}HP
                               </span>
-                              {!locked && usesLeft !== null && !exhausted ? (
+                              {usesLeft !== null && !exhausted ? (
                                 <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full border border-amber-300 bg-[#081124] px-1 text-[8px] font-black text-amber-200 tabular-nums">
                                   {usesLeft}
                                 </span>
@@ -1850,8 +1922,8 @@ export function ArenaPage({
                         })}
                       </div>
 
-                      {/* Primary Attack Button + Jump Button */}
-                      <div className="flex items-end gap-2">
+                      {/* Primary Attack Button (Dedicated GADA ATTACK for Bhima) + Jump Button */}
+                      <div className="flex items-end gap-1.5 sm:gap-2">
                         <button
                           type="button"
                           disabled={effectivePaused}
@@ -1860,9 +1932,9 @@ export function ArenaPage({
                             playArenaTone('jump', muted);
                           }}
                           aria-label="Jump"
-                          className="flex h-12 w-12 cursor-pointer flex-col items-center justify-center rounded-full border-2 border-slate-300/75 bg-[#0D1A37]/94 text-[10px] font-black text-white shadow-xl hover:border-amber-300 disabled:opacity-50"
+                          className="flex h-10 w-10 cursor-pointer flex-col items-center justify-center rounded-full border-2 border-slate-300/75 bg-[#0D1A37]/94 text-[9px] font-black text-white shadow-xl hover:border-amber-300 disabled:opacity-50 sm:h-12 sm:w-12 sm:text-[10px]"
                         >
-                          <Zap className="h-4 w-4 text-sky-300" />
+                          <Zap className="h-3.5 w-3.5 text-sky-300 sm:h-4 sm:w-4" />
                           <span>Jump</span>
                         </button>
 
@@ -1871,18 +1943,33 @@ export function ArenaPage({
                             type="button"
                             disabled={
                               Boolean(castingSlotId) ||
+                              requestingChallenge ||
                               effectivePaused ||
                               renderAbilityStatus(basicSlot).onCooldown
                             }
                             onClick={() => void handleCastAbility(basicSlot)}
                             aria-label={`${basicSlot.name} (${basicSlot.damage} HP)`}
-                            className="flex h-16 w-16 cursor-pointer flex-col items-center justify-center rounded-full border-3 border-sky-300 bg-gradient-to-br from-sky-600 to-blue-800 text-white shadow-2xl transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-55 sm:h-18 sm:w-18"
+                            className={cn(
+                              'flex h-14 cursor-pointer flex-col items-center justify-center rounded-full border-3 text-white shadow-2xl transition active:scale-95 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-55 sm:h-16',
+                              activeHeroId === 'bhima'
+                                ? 'w-16 border-amber-300 bg-gradient-to-br from-amber-600 via-orange-700 to-amber-900 sm:w-20'
+                                : 'w-14 border-sky-300 bg-gradient-to-br from-sky-600 to-blue-800 sm:w-16',
+                            )}
                           >
-                            <Sword className="h-6 w-6" />
-                            <span className="text-[9px] font-black uppercase">
+                            {activeHeroId === 'bhima' ? (
+                              <GadaIcon className="h-5 w-5 text-amber-200 sm:h-6 sm:w-6" />
+                            ) : (
+                              <Sword className="h-5 w-5 sm:h-6 sm:w-6" />
+                            )}
+                            <span className="mt-0.5 text-[7px] font-black uppercase leading-none tracking-tight sm:text-[8px]">
                               {renderAbilityStatus(basicSlot).onCooldown
                                 ? `${(renderAbilityStatus(basicSlot).dynamicCdMs / 1000).toFixed(1)}s`
-                                : `${basicSlot.damage} HP`}
+                                : activeHeroId === 'bhima'
+                                  ? 'GADA ATTACK'
+                                  : basicSlot.name.split(' ')[0]}
+                            </span>
+                            <span className="text-[7px] font-bold text-amber-200 leading-none tabular-nums sm:text-[8px]">
+                              {basicSlot.damage} HP
                             </span>
                           </button>
                         ) : null}
@@ -1927,8 +2014,8 @@ export function ArenaPage({
 
                 {/* PAUSE MENU OVERLAY */}
                 {activeMatch && activeMatch.status === 'active' && localPaused && !activeMatch.pendingChallenge && !challengeOutcome ? (
-                  <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#060D1E]/90 p-4">
-                    <div className="w-full max-w-sm rounded-2xl border-2 border-amber-400 bg-[#0D1A37] p-5 text-center shadow-2xl">
+                  <div className="absolute inset-0 z-30 flex items-center justify-center overflow-y-auto bg-[#060D1E]/90 p-3">
+                    <div className="my-auto max-h-full w-full max-w-sm overflow-y-auto rounded-2xl border-2 border-amber-400 bg-[#0D1A37] p-4 text-center shadow-2xl sm:p-5">
                       <h2 className="font-display text-xl font-black uppercase tracking-wider text-amber-300">
                         Coliseum Paused
                       </h2>
@@ -2023,16 +2110,16 @@ export function ArenaPage({
 
                 {/* END-OF-MATCH VICTORY / DEFEAT OVERLAY (Same 3D Characters Posing in Background!) */}
                 {activeMatch && activeMatch.status !== 'active' ? (
-                  <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#060D1E]/85 p-4">
-                    <div className="w-full max-w-md rounded-2xl border-2 border-amber-400 bg-[#0D1A37] p-6 text-center shadow-2xl">
-                      <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full border-2 border-amber-400 bg-amber-500/20">
+                  <div className="absolute inset-0 z-20 flex items-center justify-center overflow-y-auto bg-[#060D1E]/85 p-3">
+                    <div className="my-auto max-h-full w-full max-w-md overflow-y-auto rounded-2xl border-2 border-amber-400 bg-[#0D1A37] p-4 text-center shadow-2xl sm:p-6">
+                      <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border-2 border-amber-400 bg-amber-500/20 sm:h-14 sm:w-14">
                         {activeMatch.status === 'victory' ? (
-                          <Trophy className="h-8 w-8 text-amber-300" />
+                          <Trophy className="h-7 w-7 text-amber-300 sm:h-8 sm:w-8" />
                         ) : (
-                          <Swords className="h-8 w-8 text-sky-300" />
+                          <Swords className="h-7 w-7 text-sky-300 sm:h-8 sm:w-8" />
                         )}
                       </div>
-                      <h2 className="mt-3 text-2xl font-black uppercase tracking-wider text-amber-300">
+                      <h2 className="mt-2.5 text-xl font-black uppercase tracking-wider text-amber-300 sm:mt-3 sm:text-2xl">
                         {activeMatch.status === 'victory'
                           ? 'Arena Victory!'
                           : activeMatch.status === 'draw'
@@ -2044,7 +2131,7 @@ export function ArenaPage({
                         {activeMatch.subject} ({activeMatch.questionDifficulty})
                       </p>
 
-                      <div className="mt-4 grid grid-cols-3 gap-2 rounded-xl border border-slate-700 bg-[#081124] p-3 text-xs">
+                      <div className="mt-3 grid grid-cols-3 gap-2 rounded-xl border border-slate-700 bg-[#081124] p-2.5 text-xs sm:mt-4 sm:p-3">
                         <div>
                           <div className="text-slate-400">Solved</div>
                           <div className="mt-0.5 text-base font-black text-emerald-300 tabular-nums">
@@ -2069,17 +2156,21 @@ export function ArenaPage({
                         </div>
                       </div>
 
-                      <div className="mt-5 flex flex-wrap justify-center gap-2.5">
+                      <div className="mt-4 flex flex-wrap justify-center gap-2.5 sm:mt-5">
                         <button
                           type="button"
-                          onClick={() => void handleStartBattle()}
+                          onClick={() => {
+                            onRequestArenaFullscreen?.();
+                            setImmersiveBattle(true);
+                            void handleStartBattle();
+                          }}
                           className="cursor-pointer rounded-xl bg-amber-500 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-amber-400"
                         >
                           Battle Again
                         </button>
                         <button
                           type="button"
-                          onClick={() => setActiveMatch(null)}
+                          onClick={exitBattleToLobby}
                           className="cursor-pointer rounded-xl border border-slate-600 bg-[#122146] px-4 py-2 text-xs font-bold text-slate-100 hover:border-amber-400"
                         >
                           Change Setup
@@ -2153,7 +2244,7 @@ export function ArenaPage({
                     </div>
                     {chosenMode === 'ranked' ? (
                       <p className="mt-2.5 rounded-lg border border-sky-500/40 bg-sky-950/60 px-3 py-1.5 text-[11px] text-sky-200">
-                        Ranked Arena evaluates performance & awards Ranked Points ({arenaState?.rankedPoints ?? 1000} RP) against AI Guardians. Live public PvP matchmaking remains disabled.
+                        Ranked Arena evaluates performance & awards Ranked Points ({arenaState?.rankedPoints ?? 1000} RP) against AI Guardians separately from live Online PvP.
                       </p>
                     ) : null}
                   </div>
@@ -2272,19 +2363,33 @@ export function ArenaPage({
                   {/* Start Battle CTA */}
                   <button
                     type="button"
-                    disabled={startingBattle || !activeHeroState?.unlocked}
-                    onClick={() => void handleStartBattle()}
-                    className="flex min-h-[48px] w-full cursor-pointer items-center justify-center gap-2 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 px-5 py-3.5 text-sm font-black uppercase tracking-wider text-slate-950 shadow-xl transition hover:from-amber-400 hover:to-orange-400 disabled:cursor-not-allowed disabled:opacity-50"
+                    aria-busy={startingBattle}
+                    disabled={startingBattle || !activeHeroState?.unlocked || !chosenSubject.trim()}
+                    onClick={() => {
+                      if (!startingBattle && activeHeroState?.unlocked && chosenSubject.trim()) {
+                        onRequestArenaFullscreen?.();
+                        setImmersiveBattle(true);
+                      }
+                      void handleStartBattle();
+                    }}
+                    className="flex min-h-[52px] w-full cursor-pointer items-center justify-center gap-2.5 rounded-2xl border border-amber-200/60 bg-gradient-to-r from-amber-500 via-amber-400 to-orange-500 px-6 py-3.5 text-base font-black uppercase tracking-wider text-slate-950 shadow-xl shadow-amber-950/40 transition hover:from-amber-400 hover:to-orange-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-55"
                   >
-                    <Flame className="h-5 w-5" />
+                    {startingBattle ? (
+                      <span
+                        className="h-5 w-5 animate-spin rounded-full border-2 border-slate-950 border-t-transparent"
+                        aria-hidden="true"
+                      />
+                    ) : (
+                      <Flame className="h-5 w-5 shrink-0" aria-hidden="true" />
+                    )}
                     <span>
                       {startingBattle
-                        ? 'Summoning Coliseum...'
+                        ? 'Starting Fight...'
                         : !activeHeroState?.unlocked
                           ? `Unlock ${activeHeroCfg.name} First`
-                          : !chosenSubject
-                            ? 'Select Subject to Enter Battle'
-                            : `Enter Battle as ${activeHeroCfg.name}`}
+                          : !chosenSubject.trim()
+                            ? 'Select Subject to Start Fight'
+                            : 'START FIGHT'}
                     </span>
                   </button>
                 </div>
@@ -2436,6 +2541,40 @@ export function ArenaPage({
               </section>
             ) : null}
           </div>
+        ) : tab === 'pvp' ? (
+          <ArenaOnlinePvpPanel
+            mode="lobby"
+            chosenHeroId={chosenHeroId}
+            onSelectHero={setChosenHeroId}
+            chosenSubject={chosenSubject}
+            questionDifficulty={questionDifficulty}
+            chosenMaterialId={chosenMaterialId}
+            materials={materials}
+            charsData={charsData}
+            subjectChoices={subjectChoices}
+            onChangeSubject={setChosenSubject}
+            onChangeDifficulty={setQuestionDifficulty}
+            onRequestFullscreen={onRequestArenaFullscreen}
+            onExitFullscreen={onExitArenaFullscreen}
+            onBattleActiveChange={setPvpBattleActive}
+          />
+        ) : tab === 'pvp-leaderboard' ? (
+          <ArenaOnlinePvpPanel
+            mode="leaderboard"
+            chosenHeroId={chosenHeroId}
+            onSelectHero={setChosenHeroId}
+            chosenSubject={chosenSubject}
+            questionDifficulty={questionDifficulty}
+            chosenMaterialId={chosenMaterialId}
+            materials={materials}
+            charsData={charsData}
+            subjectChoices={subjectChoices}
+            onChangeSubject={setChosenSubject}
+            onChangeDifficulty={setQuestionDifficulty}
+            onRequestFullscreen={onRequestArenaFullscreen}
+            onExitFullscreen={onExitArenaFullscreen}
+            onBattleActiveChange={setPvpBattleActive}
+          />
         ) : tab === 'leaderboard' ? (
           <section className="grid grid-cols-1 gap-4 lg:grid-cols-12">
             {/* Callsign & Rank Summary */}
@@ -2664,8 +2803,15 @@ export function ArenaPage({
                   <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-2.5 py-1 text-[11px] font-black uppercase tracking-wider text-amber-300">
                     <Sparkles className="h-3.5 w-3.5" />
                     <span>
-                      Unlock {activeMatch.pendingChallenge.abilityName} (
-                      {activeMatch.pendingChallenge.tier.toUpperCase()})
+                      {activeMatch.pendingChallenge.abilityName} (
+                      {activeMatch.pendingChallenge.tier === 'epic' || activeMatch.pendingChallenge.tier === 'ultimate'
+                        ? '50 HP SUPER'
+                        : activeMatch.pendingChallenge.tier === 'rare'
+                          ? '40 HP'
+                          : activeMatch.pendingChallenge.tier === 'advanced'
+                            ? '30 HP'
+                            : '20 HP'}
+                      )
                     </span>
                   </span>
                   <span className="rounded-lg border border-slate-700 bg-[#081023] px-2 py-1 text-[11px] font-bold text-sky-300">
@@ -2710,7 +2856,7 @@ export function ArenaPage({
                     onClick={() => void handleDismissChallenge()}
                     className="cursor-pointer rounded-xl border border-slate-600 bg-[#122146] px-3.5 py-2 text-xs font-bold text-slate-300 hover:border-slate-400"
                   >
-                    Cancel & Resume
+                    Cancel Attack
                   </button>
                   <button
                     type="button"
@@ -2718,7 +2864,7 @@ export function ArenaPage({
                     onClick={() => void handleSubmitChallengeAnswer()}
                     className="cursor-pointer rounded-xl bg-amber-500 px-5 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-amber-400 disabled:opacity-50"
                   >
-                    {submittingAnswer ? 'Checking...' : 'Submit Answer'}
+                    {submittingAnswer ? 'Validating...' : 'Submit & Strike'}
                   </button>
                 </div>
               </>
@@ -2738,13 +2884,13 @@ export function ArenaPage({
                       )}
                     >
                       {challengeOutcome.isCorrect
-                        ? `${challengeOutcome.abilityName} Unlocked!`
-                        : 'Superpower Stays Locked'}
+                        ? `${challengeOutcome.abilityName} Landed!`
+                        : 'Attack Cancelled (0 Damage)'}
                     </h3>
                     <p className="text-xs text-slate-300">
                       {challengeOutcome.isCorrect
-                        ? `Correct! Your superpower is ready to unleash (+${challengeOutcome.arenaXpEarned} Arena XP).`
-                        : 'Incorrect answer — superpower stayed locked. Review the explanation and try again.'}
+                        ? `Correct! Dealt ${challengeOutcome.damageDealt ?? 0} HP damage (+${challengeOutcome.arenaXpEarned} Arena XP).`
+                        : `Incorrect answer — 0 damage dealt. ${((challengeOutcome.recoveryCooldownMs ?? 2500) / 1000).toFixed(1)}s recovery cooldown applied.`}
                     </p>
                   </div>
                 </div>

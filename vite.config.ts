@@ -62,9 +62,8 @@ export default defineConfig(() => {
               },
               {
                 name: 'firebase-vendor',
-                test: /[\\/]node_modules[\\/](firebase|@firebase)[\\/]/,
+                test: /[\\/]node_modules[\\/](firebase|@firebase|idb)[\\/]/,
                 priority: 10,
-                includeDependenciesRecursively: false,
               },
             ],
           },

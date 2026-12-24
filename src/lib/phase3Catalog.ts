@@ -64,7 +64,7 @@ export const ARENA_MODE_CONFIG: Record<
     subtitle: 'Real-Time AI Duel',
     durationSec: 120,
     description:
-      'Move, dodge, strike with Basic & Advanced moves, and unlock Rare/Epic/Ultimate Superpowers with study questions.',
+      'Move, dodge, and strike with 20/30/40 HP attacks or 50 HP Superpowers — each powered by a server-validated subject question.',
     rewardsEligible: true,
   },
   ranked: {
@@ -73,7 +73,7 @@ export const ARENA_MODE_CONFIG: Record<
     subtitle: 'Rated AI Ladder',
     durationSec: 120,
     description:
-      'Calibrated ranked duel against stronger AI behavior that updates your Ranked Rating & Arena Leaderboard. (Live public PvP stays disabled.)',
+      'Calibrated ranked duel against stronger AI behavior that updates your AI Arena Ladder rating separately from live Online PvP.',
     rewardsEligible: true,
   },
   training: {
@@ -96,6 +96,9 @@ export const ARENA_MODE_CONFIG: Record<
   },
 };
 
+export const ARENA_WRONG_ANSWER_COOLDOWN_MS = 2500;
+export const ARENA_MAX_RADIUS_METERS = 8.55;
+
 export const ARENA_DAMAGE_TIERS: Record<
   ArenaAbilityTier,
   {
@@ -105,47 +108,59 @@ export const ARENA_DAMAGE_TIERS: Record<
     rangeMeters: number;
     maxUses: number | null;
     requiresUnlock: boolean;
+    requiresQuestion: boolean;
+    isSuperpower: boolean;
   }
 > = {
   basic: {
     tierLabel: 'Basic',
-    damage: 10,
-    cooldownMs: 1100,
-    rangeMeters: 4.5,
+    damage: 20,
+    cooldownMs: 1600,
+    rangeMeters: 6.5,
     maxUses: null,
     requiresUnlock: false,
+    requiresQuestion: true,
+    isSuperpower: false,
   },
   advanced: {
     tierLabel: 'Advanced',
-    damage: 20,
-    cooldownMs: 3000,
-    rangeMeters: 7.5,
+    damage: 30,
+    cooldownMs: 3200,
+    rangeMeters: 9.0,
     maxUses: null,
     requiresUnlock: false,
+    requiresQuestion: true,
+    isSuperpower: false,
   },
   rare: {
     tierLabel: 'Rare',
-    damage: 30,
-    cooldownMs: 5200,
-    rangeMeters: 10.5,
-    maxUses: 5,
-    requiresUnlock: true,
+    damage: 40,
+    cooldownMs: 4800,
+    rangeMeters: 11.5,
+    maxUses: null,
+    requiresUnlock: false,
+    requiresQuestion: true,
+    isSuperpower: false,
   },
   epic: {
     tierLabel: 'Epic',
-    damage: 40,
-    cooldownMs: 7400,
-    rangeMeters: 12.5,
-    maxUses: 4,
-    requiresUnlock: true,
+    damage: 50,
+    cooldownMs: 7500,
+    rangeMeters: 13.5,
+    maxUses: 3,
+    requiresUnlock: false,
+    requiresQuestion: true,
+    isSuperpower: true,
   },
   ultimate: {
     tierLabel: 'Ultimate',
     damage: 50,
-    cooldownMs: 10000,
+    cooldownMs: 9500,
     rangeMeters: 15.0,
     maxUses: 2,
-    requiresUnlock: true,
+    requiresUnlock: false,
+    requiresQuestion: true,
+    isSuperpower: true,
   },
 };
 
@@ -224,14 +239,14 @@ export const HERO_BATTLE_BLUEPRINTS: Record<string, HeroBattleAbilityBlueprint> 
     ],
   },
   bhima: {
-    basicName: 'Vayu Punch',
-    basicHindiName: 'वायु मुष्टि',
-    basicSummary: 'Balanced melee strike channeling wind-born stamina.',
+    basicName: 'Gada Attack',
+    basicHindiName: 'गदा प्रहार',
+    basicSummary: 'Heavy golden Gada arc swing anchored by disciplined footwork and wind-born momentum.',
     basicVfx: 'slash',
     abilitiesMeta: [
       {name: 'Strength', hindiName: 'बल प्रहार', summary: 'Decisive stance strike shaking the stone floor.', vfx: 'gale'},
       {name: 'Gada Yuddha', hindiName: 'गदा युद्ध', summary: 'Heavy golden mace arc built on sheer balance and power.', vfx: 'slash'},
-      {name: 'Vayu Force', hindiName: 'वायु शक्ति', summary: 'Gusting cyclone wave of unstoppable wind-born energy.', vfx: 'gale'},
+      {name: 'Vayu Force', hindiName: 'वायु शक्ति', summary: 'Superpower cyclone wave of unstoppable wind-born energy.', vfx: 'gale'},
       {name: 'Mahabal', hindiName: 'महाबल', summary: 'Ultimate tempest shockwave echoing across the coliseum.', vfx: 'lightning'},
     ],
   },
@@ -348,8 +363,7 @@ export function buildHeroAbilitySlots(
 
   return tiers.map((t) => {
     const cfg = ARENA_DAMAGE_TIERS[t.tier];
-    const isUnlocked =
-      mode === 'training' ? true : !cfg.requiresUnlock || unlocked.has(t.tier);
+    const isUnlocked = true;
     const cdEnd = cooldownEndsAtMs[t.slotId] ?? 0;
     const cooldownRemainingMs = Math.max(0, cdEnd - nowMs);
     return {
@@ -360,11 +374,13 @@ export function buildHeroAbilitySlots(
       hindiName: t.hindiName,
       summary: t.summary,
       damage: cfg.damage,
-      cooldownMs: mode === 'training' ? Math.round(cfg.cooldownMs * 0.55) : cfg.cooldownMs,
+      cooldownMs: mode === 'training' ? Math.round(cfg.cooldownMs * 0.65) : cfg.cooldownMs,
       rangeMeters: cfg.rangeMeters,
-      maxUses: mode === 'training' ? null : cfg.maxUses,
-      requiresUnlock: mode === 'training' ? false : cfg.requiresUnlock,
-      unlocked: isUnlocked,
+      maxUses: cfg.maxUses,
+      requiresUnlock: false,
+      requiresQuestion: cfg.requiresQuestion,
+      isSuperpower: cfg.isSuperpower,
+      unlocked: isUnlocked && unlocked.size >= 0,
       usesUsed: abilityUses[t.slotId] ?? 0,
       cooldownRemainingMs,
       vfxKind: t.vfxKind,
