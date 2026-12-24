@@ -412,11 +412,28 @@ export function buildArticulatedCharacter(
   const root = new THREE.Group();
   root.scale.setScalar(spec.scaleFactor);
 
+  const isVedicAutomaton = characterId === 'ai-vedic-automaton';
   let disposed = false;
   let glbRoot: THREE.Group | null = null;
   let glbMixer: THREE.AnimationMixer | null = null;
   let glbActions: Record<string, THREE.AnimationAction> = {};
-  let glbAnimSources: Record<string, AnimSourceKind> = {};
+  let glbAnimSources: Record<string, AnimSourceKind> = isVedicAutomaton
+    ? {
+        idle: 'procedural_temporary',
+        walk: 'procedural_temporary',
+        run: 'procedural_temporary',
+        intro: 'procedural_temporary',
+        attack_basic: 'procedural_temporary',
+        attack_super: 'procedural_temporary',
+        superpower_1: 'procedural_temporary',
+        superpower_2: 'procedural_temporary',
+        jump: 'procedural_temporary',
+        defend: 'procedural_temporary',
+        hit: 'procedural_temporary',
+        victory: 'procedural_temporary',
+        defeat: 'procedural_temporary',
+      }
+    : {};
   let glbRightHandSocket: THREE.Object3D | null = null;
   let superpowerVfx: SuperpowerVfxHandle | null = null;
   let currentGlbAction: THREE.AnimationAction | null = null;
@@ -1154,15 +1171,35 @@ export function buildArticulatedCharacter(
       tailGroup.rotation.y = Math.sin(elapsedSec * 3.2) * 0.24;
     }
 
+    // Exact lowest foot-corner Y relative to pelvis origin for procedural grounding
+    const computeMinFootOffsetY = (pelvisRx: number, hipRx: number, kneeRx: number) => {
+      const alpha = pelvisRx + hipRx;
+      const beta = alpha + kneeRx;
+      const hipY = -0.08 * Math.cos(pelvisRx);
+      const kneeY = hipY - 0.42 * Math.cos(alpha);
+      const footOriginY = kneeY - 0.4 * Math.cos(beta);
+      const cosB = Math.cos(beta);
+      const sinB = Math.sin(beta);
+      const c0 = -0.05 * cosB - -0.08 * sinB;
+      const c1 = -0.05 * cosB - 0.2 * sinB;
+      const c2 = 0.05 * cosB - -0.08 * sinB;
+      const c3 = 0.05 * cosB - 0.2 * sinB;
+      return footOriginY + Math.min(c0, c1, c2, c3);
+    };
+
     // Target bone rotations
     let pY = 0.96;
     let torsoX = 0;
     let torsoY = 0;
     let torsoZ = 0;
+    let headX = 0;
+    let headY = 0;
     let sLx = 0.15;
+    let sLy = 0;
     let sLz = 0.2;
     let eLx = -0.45;
     let sRx = -0.25;
+    let sRy = 0;
     let sRz = -0.22;
     let eRx = -0.55;
     let hLx = 0;
@@ -1170,8 +1207,206 @@ export function buildArticulatedCharacter(
     let hRx = 0;
     let kRx = 0.05;
     let rootRotX = 0;
+    let rootRotZ = 0;
 
-    if (animState === 'idle') {
+    if (isVedicAutomaton) {
+      // Dedicated grounded procedural animation controller for Vedic Automaton (no GLB / no mixer)
+      if (animState === 'idle') {
+        const breath = Math.sin(elapsedSec * 2.8);
+        pY = 0.96 + Math.max(0, breath) * 0.018;
+        torsoX = 0.03 + breath * 0.025;
+        headX = -0.02 - breath * 0.02;
+        headY = Math.sin(elapsedSec * 1.1) * 0.08;
+        hLx = -0.04;
+        kLx = 0.08;
+        hRx = -0.04;
+        kRx = 0.08;
+        sLx = 0.12 + breath * 0.05;
+        sLz = 0.22;
+        eLx = -0.42 - breath * 0.04;
+        sRx = -0.28 - breath * 0.05;
+        sRz = -0.22;
+        eRx = -0.58 + breath * 0.03;
+      } else if (animState === 'walk' || animState === 'run') {
+        const isRun = animState === 'run';
+        const freq = isRun ? 10.5 : 6.4;
+        const amp = isRun ? 0.62 : 0.38;
+        const phase = elapsedSec * freq;
+        const strideL = Math.sin(phase);
+        const strideR = -strideL;
+        hLx = strideL * amp;
+        hRx = strideR * amp;
+        // Anatomical knee bend on swing recovery (never hyperextending forward)
+        kLx = Math.max(0.08, -Math.cos(phase) * amp * 0.95 + (isRun ? 0.22 : 0.1));
+        kRx = Math.max(0.08, Math.cos(phase) * amp * 0.95 + (isRun ? 0.22 : 0.1));
+        torsoX = isRun ? 0.2 : 0.07;
+        torsoY = -strideL * (isRun ? 0.16 : 0.09);
+        torsoZ = strideL * (isRun ? 0.04 : 0.02);
+        headX = -torsoX * 0.65;
+        headY = -torsoY * 0.85;
+        sLx = -strideL * amp * 0.72;
+        sRx = -strideR * amp * 0.72;
+        eLx = isRun ? -0.95 : -0.52;
+        eRx = isRun ? -0.85 : -0.58;
+        const minFootL = computeMinFootOffsetY(0, hLx, kLx);
+        const minFootR = computeMinFootOffsetY(0, hRx, kRx);
+        pY = Math.max(0.95, -Math.min(minFootL, minFootR)) + Math.abs(Math.sin(phase)) * (isRun ? 0.07 : 0.032);
+      } else if (animState === 'jump' || jumpElapsed >= 0) {
+        const dur = jumpDurationSec;
+        const jt = jumpElapsed >= 0 ? Math.min(1, jumpElapsed / dur) : 0.5;
+        const tuck = Math.sin(jt * Math.PI);
+        torsoX = -0.14 * tuck;
+        headX = 0.1 * tuck;
+        sRx = -1.65 * tuck;
+        sLx = -1.45 * tuck;
+        sRz = -0.36;
+        sLz = 0.36;
+        eLx = -0.75 * tuck;
+        eRx = -0.65 * tuck;
+        hLx = -0.52 * tuck;
+        kLx = 0.82 * tuck + 0.06;
+        hRx = -0.34 * tuck;
+        kRx = 0.62 * tuck + 0.06;
+      } else if (animState === 'intro') {
+        const p = Math.min(1, stateElapsed / 1.1);
+        const wave = Math.sin(p * Math.PI);
+        torsoY = wave * 0.3;
+        headY = -wave * 0.2;
+        headX = -wave * 0.08;
+        sRx = -1.95 * wave;
+        sRz = -0.48;
+        eRx = -0.35;
+        sLx = -0.45 * wave;
+        sLz = 0.42;
+        hLx = -0.12 * wave;
+        kLx = 0.22 * wave;
+        hRx = -0.12 * wave;
+        kRx = 0.22 * wave;
+        pY = 0.96 + wave * 0.06;
+      } else if (animState === 'attack_basic') {
+        const dur =
+          stateLockUntilSec > 0 ? stateLockUntilSec : BHIMA_PROCEDURAL_CLIP_SPECS.attack_basic.duration;
+        const p = Math.min(1, stateElapsed / dur);
+        // Wind-up -> crisp forward slash -> controlled follow-through
+        const wind = p < 0.32 ? p / 0.32 : 1;
+        const strike = p >= 0.32 && p < 0.72 ? Math.sin(((p - 0.32) / 0.4) * Math.PI) : 0;
+        const follow = p >= 0.72 ? 1 - (p - 0.72) / 0.28 : 0;
+        torsoX = -0.1 * wind * (1 - strike) + 0.28 * strike;
+        torsoY = 0.38 * wind * (1 - strike) - 0.78 * strike - 0.24 * follow;
+        headX = -torsoX * 0.5;
+        headY = -torsoY * 0.65;
+        sRx = -2.05 * wind + 1.15 * strike - 0.35 * follow;
+        sRz = -0.58 * wind + 0.28 * strike;
+        sRy = -0.25 * strike;
+        eRx = -0.78 * (1 - strike) - 0.18 * strike;
+        sLx = 0.32 * strike - 0.3 * wind * (1 - strike);
+        eLx = -0.65;
+        // Grounded lunge stance for weight and stability
+        hLx = -0.32 * (strike + 0.3 * follow);
+        kLx = 0.56 * (strike + 0.3 * follow) + 0.08;
+        hRx = 0.18 * strike;
+        kRx = 0.16 * strike + 0.08;
+        pY = Math.max(0.88, -Math.min(computeMinFootOffsetY(0, hLx, kLx), computeMinFootOffsetY(0, hRx, kRx)));
+      } else if (animState === 'attack_super' || isSuperpowerState(animState)) {
+        const dur = stateLockUntilSec > 0 ? stateLockUntilSec : 0.78;
+        const p = Math.min(1, stateElapsed / dur);
+        const windup = p < 0.38 ? p / 0.38 : 1;
+        const slash = p >= 0.38 ? Math.sin(((p - 0.38) / 0.62) * Math.PI) : 0;
+        torsoY = -0.76 * windup + 1.28 * slash;
+        torsoX = -0.16 * windup + 0.38 * slash;
+        torsoZ = -0.14 * slash;
+        headX = -torsoX * 0.55;
+        headY = -torsoY * 0.45;
+        sRx = -2.15 * windup + 1.05 * slash;
+        sRz = -0.82 * windup + 0.2 * slash;
+        eRx = p < 0.38 ? -0.65 : -0.18;
+        sLx = -1.25 * Math.sin(p * Math.PI);
+        sLz = 0.48;
+        eLx = -0.4;
+        hLx = -0.34 * slash - 0.14 * windup;
+        kLx = 0.62 * slash + 0.26 * windup;
+        hRx = 0.18 * slash - 0.1 * windup;
+        kRx = 0.24 * slash + 0.2 * windup;
+        const baseFloorY = Math.max(
+          0.9,
+          -Math.min(computeMinFootOffsetY(0, hLx, kLx), computeMinFootOffsetY(0, hRx, kRx)),
+        );
+        pY = baseFloorY + Math.sin(p * Math.PI) * 0.18;
+      } else if (animState === 'defend') {
+        // Bent-knee grounded guard crouch (eliminates previous -0.09m floor sink)
+        torsoX = 0.14;
+        headX = -0.1;
+        sLx = -1.05;
+        sLz = -0.42;
+        eLx = -1.12;
+        sRx = -0.98;
+        sRz = 0.36;
+        eRx = -1.06;
+        hLx = -0.28;
+        kLx = 0.56;
+        hRx = -0.28;
+        kRx = 0.56;
+        pY = -Math.min(computeMinFootOffsetY(0, hLx, kLx), computeMinFootOffsetY(0, hRx, kRx));
+      } else if (animState === 'hit') {
+        const dur =
+          stateLockUntilSec > 0 ? stateLockUntilSec : BHIMA_PROCEDURAL_CLIP_SPECS.hit.duration;
+        const recoil = Math.sin(Math.min(1, stateElapsed / dur) * Math.PI);
+        torsoX = -0.36 * recoil;
+        torsoZ = 0.08 * recoil;
+        headX = -0.2 * recoil;
+        sLx = 0.42 * recoil;
+        sRx = 0.46 * recoil;
+        eLx = -0.35;
+        eRx = -0.35;
+        hLx = -0.2 * recoil;
+        kLx = 0.38 * recoil + 0.08;
+        hRx = -0.12 * recoil;
+        kRx = 0.26 * recoil + 0.08;
+        pY = -Math.min(computeMinFootOffsetY(0, hLx, kLx), computeMinFootOffsetY(0, hRx, kRx));
+      } else if (animState === 'victory') {
+        const bounce = Math.abs(Math.sin(elapsedSec * 3.8));
+        const crouch = 1 - bounce;
+        torsoX = -0.08 * bounce;
+        headX = -0.06;
+        headY = Math.sin(elapsedSec * 1.9) * 0.12;
+        sRx = -2.28 + Math.sin(elapsedSec * 3.8) * 0.14;
+        sLx = -2.12 - Math.sin(elapsedSec * 3.8) * 0.14;
+        sRz = -0.34;
+        sLz = 0.34;
+        eLx = -0.28;
+        eRx = -0.28;
+        hLx = -0.14 * crouch;
+        kLx = 0.28 * crouch + 0.05;
+        hRx = -0.14 * crouch;
+        kRx = 0.28 * crouch + 0.05;
+        pY =
+          -Math.min(computeMinFootOffsetY(0, hLx, kLx), computeMinFootOffsetY(0, hRx, kRx)) +
+          bounce * 0.06;
+      } else if (animState === 'defeat') {
+        // Controlled grounded power-down kneel & tilt backward without piercing the floor
+        const settle = Math.min(1, stateElapsed / 0.55);
+        rootRotX = -Math.PI * 0.38 * settle;
+        torsoX = 0.24 * settle;
+        headX = 0.22 * settle;
+        sLx = 0.35 * settle;
+        sLz = 0.42 * settle;
+        eLx = -0.25;
+        sRx = 0.4 * settle;
+        sRz = -0.46 * settle;
+        eRx = -0.22;
+        hLx = -0.45 * settle;
+        kLx = 0.92 * settle;
+        hRx = -0.45 * settle;
+        kRx = 0.92 * settle;
+        pY = Math.max(
+          0.42,
+          -Math.min(
+            computeMinFootOffsetY(rootRotX, hLx, kLx),
+            computeMinFootOffsetY(rootRotX, hRx, kRx),
+          ),
+        );
+      }
+    } else if (animState === 'idle') {
       pY = 0.96 + Math.sin(elapsedSec * 3.1) * 0.03;
       sLx = 0.15 + Math.sin(elapsedSec * 3.1) * 0.06;
       sRx = -0.28 - Math.sin(elapsedSec * 3.1) * 0.06;
@@ -1313,22 +1548,42 @@ export function buildArticulatedCharacter(
       pY = 0.45;
     }
 
-    const dampK = animState === 'attack_super' ? 18 : 14;
+    const dampK = animState === 'attack_super' || (isVedicAutomaton && isSuperpowerState(animState)) ? 18 : 14;
     pelvis.position.y = THREE.MathUtils.damp(pelvis.position.y, pY, dampK, safeDt);
     torso.rotation.x = THREE.MathUtils.damp(torso.rotation.x, torsoX, dampK, safeDt);
     torso.rotation.y = THREE.MathUtils.damp(torso.rotation.y, torsoY, dampK, safeDt);
     torso.rotation.z = THREE.MathUtils.damp(torso.rotation.z, torsoZ, dampK, safeDt);
     shoulderL.rotation.x = THREE.MathUtils.damp(shoulderL.rotation.x, sLx, dampK, safeDt);
+    shoulderL.rotation.y = THREE.MathUtils.damp(shoulderL.rotation.y, sLy, dampK, safeDt);
     shoulderL.rotation.z = THREE.MathUtils.damp(shoulderL.rotation.z, sLz, dampK, safeDt);
     elbowL.rotation.x = THREE.MathUtils.damp(elbowL.rotation.x, eLx, dampK, safeDt);
     shoulderR.rotation.x = THREE.MathUtils.damp(shoulderR.rotation.x, sRx, dampK, safeDt);
+    shoulderR.rotation.y = THREE.MathUtils.damp(shoulderR.rotation.y, sRy, dampK, safeDt);
     shoulderR.rotation.z = THREE.MathUtils.damp(shoulderR.rotation.z, sRz, dampK, safeDt);
     elbowR.rotation.x = THREE.MathUtils.damp(elbowR.rotation.x, eRx, dampK, safeDt);
     hipL.rotation.x = THREE.MathUtils.damp(hipL.rotation.x, hLx, dampK, safeDt);
     kneeL.rotation.x = THREE.MathUtils.damp(kneeL.rotation.x, kLx, dampK, safeDt);
     hipR.rotation.x = THREE.MathUtils.damp(hipR.rotation.x, hRx, dampK, safeDt);
     kneeR.rotation.x = THREE.MathUtils.damp(kneeR.rotation.x, kRx, dampK, safeDt);
-    pelvis.rotation.x = THREE.MathUtils.damp(pelvis.rotation.x, rootRotX, 8, safeDt);
+    pelvis.rotation.x = THREE.MathUtils.damp(
+      pelvis.rotation.x,
+      rootRotX,
+      isVedicAutomaton ? dampK : 8,
+      safeDt,
+    );
+    if (isVedicAutomaton) {
+      headGroup.rotation.x = THREE.MathUtils.damp(headGroup.rotation.x, headX, dampK, safeDt);
+      headGroup.rotation.y = THREE.MathUtils.damp(headGroup.rotation.y, headY, dampK, safeDt);
+      pelvis.rotation.z = THREE.MathUtils.damp(pelvis.rotation.z, rootRotZ, dampK, safeDt);
+      // Enforce post-damping foot grounding so mid-transition frames (e.g. defeat fall) never sink below y = 0
+      const actualMinFootY = Math.min(
+        computeMinFootOffsetY(pelvis.rotation.x, hipL.rotation.x, kneeL.rotation.x),
+        computeMinFootOffsetY(pelvis.rotation.x, hipR.rotation.x, kneeR.rotation.x),
+      );
+      if (pelvis.position.y + actualMinFootY < 0) {
+        pelvis.position.y = -actualMinFootY;
+      }
+    }
   };
 
   const dispose = () => {

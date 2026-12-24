@@ -1555,7 +1555,7 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
 
     return (
       <div className="relative h-full w-full overflow-hidden rounded-2xl border-2 border-[#C89B3C]/65 bg-[#0A1328]">
-        <div ref={mountRef} className="h-full w-full" />
+        <div ref={mountRef} className="h-full w-full touch-none select-none" />
 
         {/* Projected 3D Overhead Fighter Plates (Solid dark, zero backdrop-blur) */}
         <div

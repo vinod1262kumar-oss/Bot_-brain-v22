@@ -1,5 +1,6 @@
 import React, {useState} from 'react';
 import {
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
   BookOpen,
@@ -10,6 +11,7 @@ import {
   ShieldCheck,
   UserCheck,
 } from 'lucide-react';
+import {PreLoginIntro} from '@/src/components/PreLoginIntro';
 import {
   BotBrainLogo,
   CustomSubjectAdder,
@@ -44,108 +46,120 @@ export function LoginScreen({
   onOpenCookiePrefs,
 }: LoginViewProps) {
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#ECEAE5] p-4 sm:p-6">
-      <div className="w-full max-w-4xl overflow-hidden rounded-[24px] border-[1.5px] border-[#1E1D1B] bg-white shadow-[0_6px_0_rgba(30,29,27,0.08)]">
-        <div className="grid grid-cols-1 md:grid-cols-12">
-          {/* Left: Brand & Sign In */}
-          <div className="flex flex-col justify-between p-6 sm:p-10 md:col-span-6 md:dashed-divider-r">
-            <div>
-              <BotBrainLogo className="h-14 max-w-[230px]" />
-              <h1 className="mt-8 font-display text-3xl font-bold tracking-tight text-[#1E1D1B]">
-                Welcome to Bot_ brain
-              </h1>
-              <p className="mt-2.5 text-sm leading-relaxed text-[#5C5851]">
-                Your friendly AI student learning companion. Sign in with your Google account to create your student profile, chat with your adaptive AI tutor, upload private study materials, and track your real learning history.
-              </p>
-
-              {error ? (
-                <ErrorBanner message={error} onDismiss={onClearError} className="mt-5" />
-              ) : null}
-
-              <div className="mt-7 space-y-3">
-                <RetroButton
-                  size="lg"
-                  className="w-full justify-center"
-                  onClick={onSignIn}
-                  disabled={busy}
-                >
-                  {busy ? 'Signing you in...' : 'Continue with Google'}
-                </RetroButton>
-                <p className="text-center text-xs text-[#5C5851]">
-                  Google Sign-In keeps your account verified and private. We never ask for your home address, school address, or full date of birth.
+    <div id="login-top" className="min-h-screen w-full overflow-x-clip bg-[#ECEAE5]">
+      <div className="flex min-h-svh flex-col items-center justify-center p-4 sm:p-6">
+        <div className="w-full max-w-4xl overflow-hidden rounded-[24px] border-[1.5px] border-[#1E1D1B] bg-white shadow-[0_6px_0_rgba(30,29,27,0.08)]">
+          <div className="grid grid-cols-1 md:grid-cols-12">
+            {/* Left: Brand & Sign In */}
+            <div className="flex flex-col justify-between p-6 sm:p-10 md:col-span-6 md:dashed-divider-r">
+              <div>
+                <BotBrainLogo className="h-14 max-w-[230px]" />
+                <h1 className="mt-8 font-display text-3xl font-bold tracking-tight text-[#1E1D1B]">
+                  Welcome to Bot_ brain
+                </h1>
+                <p className="mt-2.5 text-sm leading-relaxed text-[#5C5851]">
+                  Your friendly AI student learning companion. Sign in with your Google account to create your student profile, chat with your adaptive AI tutor, upload private study materials, and track your real learning history.
                 </p>
+
+                {error ? (
+                  <ErrorBanner message={error} onDismiss={onClearError} className="mt-5" />
+                ) : null}
+
+                <div className="mt-7 space-y-3">
+                  <RetroButton
+                    size="lg"
+                    className="w-full justify-center"
+                    onClick={onSignIn}
+                    disabled={busy}
+                  >
+                    {busy ? 'Signing you in...' : 'Continue with Google'}
+                  </RetroButton>
+                  <p className="text-center text-xs text-[#5C5851]">
+                    Google Sign-In keeps your account verified and private. We never ask for your home address, school address, or full date of birth.
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-8 flex flex-wrap items-center justify-between gap-3 border-t border-dashed border-[#C8C2B7] pt-4 text-xs text-[#5C5851]">
+                <span>Bot_ brain · Student Privacy First</span>
+                <button
+                  type="button"
+                  onClick={onOpenCookiePrefs}
+                  className="cursor-pointer font-bold text-[#1E1D1B] underline decoration-[#D97706] underline-offset-2 hover:text-[#B45309]"
+                >
+                  Cookie preferences
+                </button>
               </div>
             </div>
 
-            <div className="mt-8 flex flex-wrap items-center justify-between gap-3 border-t border-dashed border-[#C8C2B7] pt-4 text-xs text-[#5C5851]">
-              <span>Bot_ brain · Student Privacy First</span>
-              <button
-                type="button"
-                onClick={onOpenCookiePrefs}
-                className="cursor-pointer font-bold text-[#1E1D1B] underline decoration-[#D97706] underline-offset-2 hover:text-[#B45309]"
-              >
-                Cookie preferences
-              </button>
-            </div>
-          </div>
+            {/* Right: Friendly Overview Cards */}
+            <div className="flex flex-col justify-center gap-4 bg-[#FAF8F4] p-6 sm:p-8 md:col-span-6">
+              <h2 className="font-display text-lg font-semibold text-[#1E1D1B]">
+                Inside Bot_ brain
+              </h2>
 
-          {/* Right: Friendly Overview Cards */}
-          <div className="flex flex-col justify-center gap-4 bg-[#FAF8F4] p-6 sm:p-8 md:col-span-6">
-            <h2 className="font-display text-lg font-semibold text-[#1E1D1B]">
-              Inside Bot_ brain
-            </h2>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <RetroCard tone="butter" flat className="p-4">
+                  <MessageSquare className="h-5 w-5 text-[#B45309]" aria-hidden="true" />
+                  <p className="mt-2 font-display text-sm font-semibold text-[#1E1D1B]">
+                    AI Tutor
+                  </p>
+                  <p className="mt-0.5 text-xs text-[#45413B]">
+                    Step-by-step explanations adapted to your age and class.
+                  </p>
+                </RetroCard>
 
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <RetroCard tone="butter" flat className="p-4">
-                <MessageSquare className="h-5 w-5 text-[#B45309]" aria-hidden="true" />
-                <p className="mt-2 font-display text-sm font-semibold text-[#1E1D1B]">
-                  AI Tutor
-                </p>
-                <p className="mt-0.5 text-xs text-[#45413B]">
-                  Step-by-step explanations adapted to your age and class.
-                </p>
-              </RetroCard>
+                <RetroCard tone="sky" flat className="p-4">
+                  <FileText className="h-5 w-5 text-[#1D4ED8]" aria-hidden="true" />
+                  <p className="mt-2 font-display text-sm font-semibold text-[#1E1D1B]">
+                    Study Materials
+                  </p>
+                  <p className="mt-0.5 text-xs text-[#45413B]">
+                    Upload private PDFs, notes, or images and ask questions about them.
+                  </p>
+                </RetroCard>
 
-              <RetroCard tone="sky" flat className="p-4">
-                <FileText className="h-5 w-5 text-[#1D4ED8]" aria-hidden="true" />
-                <p className="mt-2 font-display text-sm font-semibold text-[#1E1D1B]">
-                  Study Materials
-                </p>
-                <p className="mt-0.5 text-xs text-[#45413B]">
-                  Upload private PDFs, notes, or images and ask questions about them.
-                </p>
-              </RetroCard>
+                <RetroCard tone="amber" flat className="p-4">
+                  <BookOpen className="h-5 w-5 text-[#9A3412]" aria-hidden="true" />
+                  <p className="mt-2 font-display text-sm font-semibold text-[#1E1D1B]">
+                    Real Dashboard
+                  </p>
+                  <p className="mt-0.5 text-xs text-[#45413B]">
+                    Track your actual XP, coins, streaks, and daily activity.
+                  </p>
+                </RetroCard>
 
-              <RetroCard tone="amber" flat className="p-4">
-                <BookOpen className="h-5 w-5 text-[#9A3412]" aria-hidden="true" />
-                <p className="mt-2 font-display text-sm font-semibold text-[#1E1D1B]">
-                  Real Dashboard
-                </p>
-                <p className="mt-0.5 text-xs text-[#45413B]">
-                  Track your actual XP, coins, streaks, and daily activity.
-                </p>
-              </RetroCard>
+                <RetroCard tone="coral" flat className="p-4">
+                  <History className="h-5 w-5 text-[#9F1239]" aria-hidden="true" />
+                  <p className="mt-2 font-display text-sm font-semibold text-[#1E1D1B]">
+                    Learning History
+                  </p>
+                  <p className="mt-0.5 text-xs text-[#45413B]">
+                    Revisit past tutor conversations and uploaded files anytime.
+                  </p>
+                </RetroCard>
+              </div>
 
-              <RetroCard tone="coral" flat className="p-4">
-                <History className="h-5 w-5 text-[#9F1239]" aria-hidden="true" />
-                <p className="mt-2 font-display text-sm font-semibold text-[#1E1D1B]">
-                  Learning History
-                </p>
-                <p className="mt-0.5 text-xs text-[#45413B]">
-                  Revisit past tutor conversations and uploaded files anytime.
-                </p>
-              </RetroCard>
-            </div>
-
-            <div className="flex items-start gap-2.5 rounded-xl border-[1.5px] border-[#1E1D1B] bg-white px-4 py-3 text-xs text-[#45413B]">
-              <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#15803D]" aria-hidden="true" />
-              <span>
-                Your tutor conversations and study materials are stored privately for your account only.
-              </span>
+              <div className="flex items-start gap-2.5 rounded-xl border-[1.5px] border-[#1E1D1B] bg-white px-4 py-3 text-xs text-[#45413B]">
+                <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#15803D]" aria-hidden="true" />
+                <span>
+                  Your tutor conversations and study materials are stored privately for your account only.
+                </span>
+              </div>
             </div>
           </div>
         </div>
+
+        <a
+          href="#bot-brain-intro"
+          className="mt-5 inline-flex items-center gap-1.5 text-xs font-bold text-[#5C5851] transition hover:text-[#1E1D1B]"
+        >
+          <span>See how Bot_ brain works before signing in</span>
+          <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+        </a>
       </div>
+
+      <PreLoginIntro busy={busy} onSignIn={onSignIn} />
     </div>
   );
 }

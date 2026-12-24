@@ -21,6 +21,11 @@ import {
   type MiniMapNormalizedCoords,
 } from '@/src/components/Arena3DViewport';
 import {CHARACTER_BY_ID, CHARACTER_ROSTER, HERO_HP_INVARIANT} from '@/src/lib/characters';
+import {
+  deriveArenaCombatPhase,
+  evaluateCombatActionGate,
+  isCombatActionToken,
+} from '@/src/lib/arenaCombatBoundary';
 import {getIdToken} from '@/src/lib/firebase';
 import type {
   ArenaAbilitySlot,
@@ -119,16 +124,80 @@ export function ArenaOnlinePvpPanel({
   });
   const [blockingUi, setBlockingUi] = useState(false);
   const [selectedOptionIdx, setSelectedOptionIdx] = useState<number | null>(null);
+  const [submittingAnswer, setSubmittingAnswer] = useState(false);
+  const [windupActive, setWindupActive] = useState(false);
+  const [recoveryActive, setRecoveryActive] = useState(false);
   const [outcomeBanner, setOutcomeBanner] = useState<ArenaChallengeOutcome | null>(null);
   const [clockMs, setClockMs] = useState(() => Date.now());
   const [syncedAtMs, setSyncedAtMs] = useState(() => Date.now());
 
+  const attackLockRef = useRef(false);
+  const answerLockRef = useRef(false);
+  const recoveryTimerRef = useRef<number | null>(null);
+  const recoveryUntilMsRef = useRef<number>(0);
+
   const pvpMatchRef = useRef<ArenaPvpMatchPublic | null>(null);
   pvpMatchRef.current = pvpMatch;
+
+  const scheduleRecovery = useCallback((durationMs: number) => {
+    if (durationMs <= 0) return;
+    if (recoveryTimerRef.current !== null) {
+      window.clearTimeout(recoveryTimerRef.current);
+    }
+    recoveryUntilMsRef.current = Date.now() + durationMs;
+    setRecoveryActive(true);
+    recoveryTimerRef.current = window.setTimeout(() => {
+      recoveryTimerRef.current = null;
+      recoveryUntilMsRef.current = 0;
+      setRecoveryActive(false);
+    }, durationMs);
+  }, []);
+
+  const clearPvpCombatLocks = useCallback(() => {
+    attackLockRef.current = false;
+    answerLockRef.current = false;
+    setSubmittingAnswer(false);
+    setWindupActive(false);
+    if (recoveryTimerRef.current !== null) {
+      window.clearTimeout(recoveryTimerRef.current);
+      recoveryTimerRef.current = null;
+    }
+    recoveryUntilMsRef.current = 0;
+    setRecoveryActive(false);
+  }, []);
+
+  const pvpCombatPhase = deriveArenaCombatPhase({
+    matchStatus: pvpMatch?.status,
+    pendingQuestion: Boolean(pvpMatch?.pendingChallenge),
+    windupActive,
+    resolvingActive: submittingAnswer,
+    recoveryActive,
+  });
 
   useEffect(() => {
     onBattleActiveChange?.(Boolean(pvpMatch));
   }, [pvpMatch, onBattleActiveChange]);
+
+  // Safety reset: release joystick & GUARD whenever paused, answering, outcome shown, or match ends
+  useEffect(() => {
+    const shouldRelease =
+      !pvpMatch ||
+      pvpMatch.status !== 'active' ||
+      pvpMatch.pausedByQuestion ||
+      Boolean(pvpMatch.pendingChallenge) ||
+      Boolean(outcomeBanner);
+    if (!shouldRelease) return;
+    joystickPointerIdRef.current = null;
+    if (joystickKnobRef.current) {
+      joystickKnobRef.current.style.transform = 'translate3d(0px, 0px, 0)';
+    }
+    viewportRef.current?.setVirtualMove(0, 0);
+    setBlockingUi(false);
+    viewportRef.current?.setManualDefending(false);
+    if (!pvpMatch || pvpMatch.status !== 'active') {
+      clearPvpCombatLocks();
+    }
+  }, [pvpMatch, outcomeBanner, clearPvpCombatLocks]);
 
   const loadPvpStats = useCallback(async () => {
     setLoadingStats(true);
@@ -234,11 +303,20 @@ export function ArenaOnlinePvpPanel({
           setCameraPreset('intro');
           onRequestFullscreen?.();
         }
+        if (m.pendingChallenge || m.status !== 'active') {
+          attackLockRef.current = false;
+          setWindupActive(false);
+        }
         if (m.status === 'finished') {
+          clearPvpCombatLocks();
           void loadPvpStats();
         }
       } else if (type === 'attack_outcome') {
         const out = msg.outcome as ArenaChallengeOutcome | undefined;
+        attackLockRef.current = false;
+        answerLockRef.current = false;
+        setSubmittingAnswer(false);
+        setWindupActive(false);
         if (!out) return;
         setSelectedOptionIdx(null);
         if (out.isCorrect) {
@@ -256,6 +334,7 @@ export function ArenaOnlinePvpPanel({
         } else {
           viewportRef.current?.showDamagePopup('opponent', 'CANCELLED (0)', 'cancel');
           setOutcomeBanner(out);
+          scheduleRecovery(out.recoveryCooldownMs ?? 2500);
         }
       } else if (type === 'opponent_attack_event') {
         const hit = Boolean(msg.hit);
@@ -275,6 +354,10 @@ export function ArenaOnlinePvpPanel({
           viewportRef.current?.showDamagePopup('hero', `-${dmg} HP`, dmg >= 50 ? 'super' : 'damage');
         }
       } else if (type === 'error' && typeof msg.message === 'string') {
+        attackLockRef.current = false;
+        answerLockRef.current = false;
+        setSubmittingAnswer(false);
+        setWindupActive(false);
         setWsError(msg.message);
       }
     };
@@ -300,19 +383,20 @@ export function ArenaOnlinePvpPanel({
         setWsError('Connection issue with multiplayer server. Retrying...');
       }
     };
-  }, [loadPvpStats, onRequestFullscreen]);
+  }, [clearPvpCombatLocks, loadPvpStats, onRequestFullscreen, scheduleRecovery]);
 
   useEffect(() => {
     mountedRef.current = true;
     void connectSocket();
     return () => {
       mountedRef.current = false;
+      clearPvpCombatLocks();
       if (reconnectTimerRef.current !== null) window.clearTimeout(reconnectTimerRef.current);
       if (pingTimerRef.current !== null) window.clearInterval(pingTimerRef.current);
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [connectSocket]);
+  }, [clearPvpCombatLocks, connectSocket]);
 
   useEffect(() => {
     if (queueState !== 'waiting') return;
@@ -372,19 +456,45 @@ export function ArenaOnlinePvpPanel({
     }
   };
 
-  const handleAbilityClick = (slot: ArenaAbilitySlot) => {
-    if (!pvpMatch || pvpMatch.status !== 'active' || pvpMatch.pausedByQuestion) return;
+  const handleAbilityClick = (
+    slot: ArenaAbilitySlot,
+    event?: React.MouseEvent<HTMLButtonElement>,
+  ) => {
+    event?.stopPropagation();
+    if (attackLockRef.current || answerLockRef.current) return;
     const dynCd = Math.max(0, slot.cooldownRemainingMs - Math.max(0, clockMs - syncedAtMs));
-    const exhausted = slot.maxUses !== null && slot.usesUsed >= slot.maxUses;
-    if (dynCd > 80 || exhausted) return;
-    if (distanceMeters > slot.rangeMeters + 1.5) {
-      viewportRef.current?.showDamagePopup('opponent', 'Out of Range!', 'miss');
-      setWsError(`Move closer for ${slot.name} (${distanceMeters.toFixed(1)}m / ${slot.rangeMeters.toFixed(1)}m)`);
+    const gate = evaluateCombatActionGate({
+      phase: pvpCombatPhase,
+      matchActive: Boolean(pvpMatch && pvpMatch.status === 'active'),
+      paused: Boolean(pvpMatch?.pausedByQuestion),
+      hasPendingQuestion: Boolean(pvpMatch?.pendingChallenge),
+      hasOutcomeBanner: Boolean(outcomeBanner),
+      slotId: slot.slotId,
+      cooldownRemainingMs: dynCd,
+      maxUses: slot.maxUses,
+      usesUsed: slot.usesUsed,
+      distanceMeters,
+      rangeMeters: slot.rangeMeters,
+      recoveryEndsAtMs: recoveryUntilMsRef.current,
+    });
+    if (!gate.allowed) {
+      if (gate.reason === 'out_of_range') {
+        viewportRef.current?.showDamagePopup('opponent', 'Out of Range!', 'miss');
+        setWsError(`Move closer for ${slot.name} (${distanceMeters.toFixed(1)}m / ${slot.rangeMeters.toFixed(1)}m)`);
+      } else if (gate.reason === 'exhausted') {
+        setWsError(`${slot.name} has no uses left in this match.`);
+      } else if (gate.reason === 'cooldown') {
+        setWsError(`${slot.name} is cooling down (${(dynCd / 1000).toFixed(1)}s).`);
+      }
       return;
     }
+    if (!isCombatActionToken(gate.token)) return;
+    attackLockRef.current = true;
+    setWindupActive(true);
+    setSelectedOptionIdx(null);
     setWsError(null);
     const anim =
-      pvpMatch.you.heroId === 'bhima'
+      pvpMatch!.you.heroId === 'bhima'
         ? slot.tier === 'basic'
           ? 'attack_basic'
           : slot.tier === 'epic'
@@ -396,11 +506,21 @@ export function ArenaOnlinePvpPanel({
           ? 'attack_super'
           : 'attack_basic';
     viewportRef.current?.triggerPlayerAnim(anim, undefined, slot.isSuperpower ? '#D97706' : '#38BDF8', true);
-    sendWs({type: 'attack_request', slotId: slot.slotId});
+    sendWs({type: 'attack_request', slotId: gate.token.slotId});
+    // Safety release in case server drops packet without emitting error/match_state
+    window.setTimeout(() => {
+      if (attackLockRef.current && !pvpMatchRef.current?.pendingChallenge) {
+        attackLockRef.current = false;
+        setWindupActive(false);
+      }
+    }, 5000);
   };
 
-  const handleSubmitAnswer = () => {
-    if (!pvpMatch?.pendingChallenge || selectedOptionIdx === null) return;
+  const handleSubmitAnswer = (event?: React.MouseEvent<HTMLButtonElement>) => {
+    event?.stopPropagation();
+    if (!pvpMatch?.pendingChallenge || selectedOptionIdx === null || answerLockRef.current) return;
+    answerLockRef.current = true;
+    setSubmittingAnswer(true);
     sendWs({
       type: 'answer_submit',
       challengeId: pvpMatch.pendingChallenge.challengeId,
@@ -726,8 +846,18 @@ export function ArenaOnlinePvpPanel({
           ) : null}
 
           {wsError ? (
-            <div className="absolute top-24 left-1/2 z-30 -translate-x-1/2 rounded-xl border border-rose-400 bg-rose-950/95 px-3 py-1 text-xs font-bold text-rose-100 shadow-xl">
-              {wsError}
+            <div className="fixed top-16 left-1/2 z-50 flex max-w-[calc(100%-1.5rem)] -translate-x-1/2 items-center gap-2 rounded-xl border border-rose-400 bg-rose-950/95 px-3 py-1.5 text-xs font-bold text-rose-100 shadow-xl">
+              <span>{wsError}</span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setWsError(null);
+                }}
+                className="cursor-pointer rounded px-1.5 py-0.5 text-[10px] font-black text-rose-200 hover:bg-rose-900"
+              >
+                Dismiss
+              </button>
             </div>
           ) : null}
 
@@ -735,7 +865,10 @@ export function ArenaOnlinePvpPanel({
           {!isFinished ? (
             <>
               {/* Bottom-left mini-map + joystick + guard */}
-              <div className="absolute bottom-2 left-2 z-20 flex items-end gap-2">
+              <div
+                className="absolute bottom-2 left-2 z-20 flex items-end gap-2"
+                onClick={(e) => e.stopPropagation()}
+              >
                 <div className="relative h-14 w-14 overflow-hidden rounded-xl border border-amber-400/60 bg-[#0A1328]/90 p-0.5">
                   <svg viewBox="-1.15 -1.15 2.3 2.3" className="h-full w-full">
                     <circle cx="0" cy="0" r="1" fill="#2C2115" stroke="#DDA93E" strokeWidth="0.06" />
@@ -745,20 +878,27 @@ export function ArenaOnlinePvpPanel({
                 </div>
                 <div
                   ref={joystickBaseRef}
+                  data-arena-control="joystick"
                   onPointerDown={(e) => {
                     e.preventDefault();
+                    e.stopPropagation();
                     joystickPointerIdRef.current = e.pointerId;
                     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
                     updateJoystickFromPointer(e.clientX, e.clientY);
                   }}
                   onPointerMove={(e) => {
+                    e.stopPropagation();
                     if (joystickPointerIdRef.current !== e.pointerId) return;
                     updateJoystickFromPointer(e.clientX, e.clientY);
                   }}
                   onPointerUp={(e) => {
+                    e.stopPropagation();
                     if (joystickPointerIdRef.current === e.pointerId) resetJoystick();
                   }}
-                  onPointerCancel={resetJoystick}
+                  onPointerCancel={(e) => {
+                    e.stopPropagation();
+                    resetJoystick();
+                  }}
                   className="relative flex h-20 w-20 touch-none select-none items-center justify-center rounded-full border-2 border-sky-300/70 bg-[#081124]/88 shadow-2xl"
                 >
                   <div
@@ -768,21 +908,30 @@ export function ArenaOnlinePvpPanel({
                 </div>
                 <button
                   type="button"
+                  data-arena-control="guard"
                   onPointerDown={(e) => {
                     e.preventDefault();
+                    e.stopPropagation();
                     setBlockingUi(true);
                     viewportRef.current?.setManualDefending(true);
                   }}
-                  onPointerUp={() => {
+                  onPointerUp={(e) => {
+                    e.stopPropagation();
                     setBlockingUi(false);
                     viewportRef.current?.setManualDefending(false);
                   }}
-                  onPointerCancel={() => {
+                  onPointerLeave={(e) => {
+                    e.stopPropagation();
+                    setBlockingUi(false);
+                    viewportRef.current?.setManualDefending(false);
+                  }}
+                  onPointerCancel={(e) => {
+                    e.stopPropagation();
                     setBlockingUi(false);
                     viewportRef.current?.setManualDefending(false);
                   }}
                   className={cn(
-                    'flex h-12 w-12 flex-col items-center justify-center rounded-full border-2 text-[9px] font-black',
+                    'flex h-12 w-12 touch-none select-none flex-col items-center justify-center rounded-full border-2 text-[9px] font-black',
                     blockingUi
                       ? 'border-sky-300 bg-sky-500 text-slate-950'
                       : 'border-sky-400/70 bg-[#081124]/92 text-sky-200',
@@ -794,8 +943,11 @@ export function ArenaOnlinePvpPanel({
               </div>
 
               {/* Bottom-right attacks */}
-              <div className="absolute right-2 bottom-2 z-20 flex flex-col items-end gap-1.5">
-                <div className="flex gap-1">
+              <div
+                className="absolute right-2 bottom-2 z-20 flex flex-col items-end gap-1.5"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex gap-1.5">
                   {secondarySlots.map((slot) => {
                     const dynCd = Math.max(0, slot.cooldownRemainingMs - Math.max(0, clockMs - syncedAtMs));
                     const onCd = dynCd > 80;
@@ -804,10 +956,11 @@ export function ArenaOnlinePvpPanel({
                       <button
                         key={slot.slotId}
                         type="button"
-                        disabled={onCd || exhausted || pvpMatch.pausedByQuestion}
-                        onClick={() => handleAbilityClick(slot)}
+                        data-arena-control={`attack-${slot.slotId}`}
+                        disabled={onCd || exhausted || pvpMatch.pausedByQuestion || pvpCombatPhase !== 'IDLE'}
+                        onClick={(e) => handleAbilityClick(slot, e)}
                         className={cn(
-                          'relative flex h-11 w-11 cursor-pointer flex-col items-center justify-center rounded-full border-2 text-center shadow-xl sm:h-13 sm:w-13',
+                          'relative flex h-11 w-11 touch-manipulation cursor-pointer flex-col items-center justify-center rounded-full border-2 text-center shadow-xl sm:h-13 sm:w-13',
                           onCd || exhausted
                             ? 'cursor-not-allowed border-slate-600 bg-[#0A1326]/92 text-slate-400'
                             : slot.isSuperpower
@@ -820,7 +973,7 @@ export function ArenaOnlinePvpPanel({
                           {onCd ? `${(dynCd / 1000).toFixed(1)}s` : `${slot.damage}HP`}
                         </span>
                         {slot.maxUses !== null ? (
-                          <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full border border-amber-300 bg-[#081124] text-[8px] font-black text-amber-200">
+                          <span className="pointer-events-none absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full border border-amber-300 bg-[#081124] text-[8px] font-black text-amber-200">
                             {Math.max(0, slot.maxUses - slot.usesUsed)}
                           </span>
                         ) : null}
@@ -831,9 +984,13 @@ export function ArenaOnlinePvpPanel({
                 <div className="flex items-end gap-2">
                   <button
                     type="button"
+                    data-arena-control="jump"
                     disabled={pvpMatch.pausedByQuestion}
-                    onClick={() => viewportRef.current?.triggerJump()}
-                    className="flex h-10 w-10 cursor-pointer flex-col items-center justify-center rounded-full border-2 border-slate-300/75 bg-[#0D1A37]/94 text-[9px] font-black text-white"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      viewportRef.current?.triggerJump();
+                    }}
+                    className="flex h-10 w-10 touch-manipulation cursor-pointer flex-col items-center justify-center rounded-full border-2 border-slate-300/75 bg-[#0D1A37]/94 text-[9px] font-black text-white disabled:opacity-50"
                   >
                     <Zap className="h-3.5 w-3.5 text-sky-300" />
                     <span>Jump</span>
@@ -841,13 +998,15 @@ export function ArenaOnlinePvpPanel({
                   {basicSlot ? (
                     <button
                       type="button"
+                      data-arena-control={pvpMatch.you.heroId === 'bhima' ? 'attack-gada' : 'attack-basic'}
                       disabled={
+                        pvpCombatPhase !== 'IDLE' ||
                         pvpMatch.pausedByQuestion ||
                         Math.max(0, basicSlot.cooldownRemainingMs - Math.max(0, clockMs - syncedAtMs)) > 80
                       }
-                      onClick={() => handleAbilityClick(basicSlot)}
+                      onClick={(e) => handleAbilityClick(basicSlot, e)}
                       className={cn(
-                        'flex h-14 cursor-pointer flex-col items-center justify-center rounded-full border-3 text-white shadow-2xl sm:h-16',
+                        'flex h-14 touch-manipulation cursor-pointer flex-col items-center justify-center rounded-full border-3 text-white shadow-2xl disabled:cursor-not-allowed disabled:opacity-55 sm:h-16',
                         pvpMatch.you.heroId === 'bhima'
                           ? 'w-16 border-amber-300 bg-gradient-to-br from-amber-600 via-orange-700 to-amber-900 sm:w-20'
                           : 'w-14 border-sky-300 bg-gradient-to-br from-sky-600 to-blue-800 sm:w-16',
@@ -905,18 +1064,23 @@ export function ArenaOnlinePvpPanel({
                     <div className="mt-4 flex justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => sendWs({type: 'dismiss_question'})}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedOptionIdx(null);
+                          clearPvpCombatLocks();
+                          sendWs({type: 'dismiss_question'});
+                        }}
                         className="cursor-pointer rounded-xl border border-slate-600 bg-[#122146] px-3 py-2 text-xs font-bold text-slate-300"
                       >
                         Cancel Attack
                       </button>
                       <button
                         type="button"
-                        disabled={selectedOptionIdx === null}
+                        disabled={selectedOptionIdx === null || submittingAnswer}
                         onClick={handleSubmitAnswer}
                         className="cursor-pointer rounded-xl bg-amber-500 px-5 py-2 text-xs font-black uppercase text-slate-950 disabled:opacity-50"
                       >
-                        Submit & Strike
+                        {submittingAnswer ? 'Validating...' : 'Submit & Strike'}
                       </button>
                     </div>
                   </>
@@ -929,13 +1093,23 @@ export function ArenaOnlinePvpPanel({
                         <XCircle className="h-9 w-9 text-rose-400" />
                       )}
                     </div>
-                    <h3 className="mt-2 text-lg font-black uppercase text-rose-300">
-                      Attack Cancelled (0 Damage)
+                    <h3
+                      className={cn(
+                        'mt-2 text-lg font-black uppercase',
+                        outcomeBanner.isCorrect ? 'text-emerald-300' : 'text-rose-300',
+                      )}
+                    >
+                      {outcomeBanner.isCorrect
+                        ? `${outcomeBanner.abilityName} Landed!`
+                        : 'Attack Cancelled (0 Damage)'}
                     </h3>
                     <p className="mt-1 text-xs text-slate-300">{outcomeBanner.explanation}</p>
                     <button
                       type="button"
-                      onClick={() => setOutcomeBanner(null)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setOutcomeBanner(null);
+                      }}
                       className="mt-4 w-full cursor-pointer rounded-xl bg-amber-500 py-2 text-xs font-black uppercase text-slate-950"
                     >
                       Resume Match

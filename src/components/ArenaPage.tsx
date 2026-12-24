@@ -53,6 +53,14 @@ import {
   RARITY_STYLE,
 } from '@/src/lib/characters';
 import {db, getFriendlyFirestoreMessage, getIdToken} from '@/src/lib/firebase';
+import {
+  beginAttackQuestionFlow,
+  createCombatActionToken,
+  deriveArenaCombatPhase,
+  isCombatActionToken,
+  type ExplicitCombatActionToken,
+  type PendingAttackSession,
+} from '@/src/lib/arenaCombatBoundary';
 import {ARENA_MODE_CONFIG, ARENA_RANK_TABLE, SHOP_ITEM_BY_ID} from '@/src/lib/phase3Catalog';
 import type {
   ArenaAbilitySlot,
@@ -246,6 +254,7 @@ export function ArenaPage({
   const [submittingAnswer, setSubmittingAnswer] = useState(false);
   const [selectedOptionIdx, setSelectedOptionIdx] = useState<number | null>(null);
   const [challengeOutcome, setChallengeOutcome] = useState<ArenaChallengeOutcome | null>(null);
+  const [pendingAttack, setPendingAttack] = useState<PendingAttackSession | null>(null);
   const [pendingSubjectPromptSlot, setPendingSubjectPromptSlot] = useState<string | null>(null);
   const [inMatchSubjectPick, setInMatchSubjectPick] = useState<string>(preferredSubjects[0] || '');
   const [superToast, setSuperToast] = useState<{title: string; detail: string} | null>(null);
@@ -255,27 +264,61 @@ export function ArenaPage({
   const [callsignNotice, setCallsignNotice] = useState<string | null>(null);
   const [muted, setMuted] = useState(false);
 
+  const [windupActive, setWindupActive] = useState(false);
+  const [recoveryActive, setRecoveryActive] = useState(false);
+
   const aiBusyRef = useRef(false);
   const timeoutSubmittedRef = useRef<string | null>(null);
   const battleStartLockRef = useRef(false);
   const castingLockRef = useRef(false);
   const challengeReqLockRef = useRef(false);
   const answerSubmitLockRef = useRef(false);
+  const pendingAttackRef = useRef<PendingAttackSession | null>(null);
   const superToastTimerRef = useRef<number | null>(null);
+  const impactTimerRef = useRef<number | null>(null);
+  const recoveryTimerRef = useRef<number | null>(null);
+  const recoveryUntilMsRef = useRef<number>(0);
 
   const exitFullscreenRef = useRef(onExitArenaFullscreen);
   exitFullscreenRef.current = onExitArenaFullscreen;
   const activeMatchRef = useRef<ArenaMatchPublic | null>(null);
   activeMatchRef.current = activeMatch;
 
+  const clearCombatTimers = useCallback(() => {
+    if (impactTimerRef.current !== null) {
+      window.clearTimeout(impactTimerRef.current);
+      impactTimerRef.current = null;
+    }
+    if (recoveryTimerRef.current !== null) {
+      window.clearTimeout(recoveryTimerRef.current);
+      recoveryTimerRef.current = null;
+    }
+    recoveryUntilMsRef.current = 0;
+  }, []);
+
+  const scheduleRecovery = useCallback((durationMs: number) => {
+    if (durationMs <= 0) return;
+    if (recoveryTimerRef.current !== null) {
+      window.clearTimeout(recoveryTimerRef.current);
+    }
+    recoveryUntilMsRef.current = Date.now() + durationMs;
+    setRecoveryActive(true);
+    recoveryTimerRef.current = window.setTimeout(() => {
+      recoveryTimerRef.current = null;
+      recoveryUntilMsRef.current = 0;
+      setRecoveryActive(false);
+    }, durationMs);
+  }, []);
+
   useEffect(() => {
     return () => {
       if (superToastTimerRef.current !== null) {
         window.clearTimeout(superToastTimerRef.current);
       }
+      clearCombatTimers();
       exitFullscreenRef.current?.();
     };
-  }, []);
+  }, [clearCombatTimers]);
 
   useEffect(() => {
     if (!activeMatch) {
@@ -310,8 +353,26 @@ export function ArenaPage({
   }, [onRequestArenaFullscreen, onExitArenaFullscreen]);
 
   const exitBattleToLobby = useCallback(() => {
+    clearCombatTimers();
+    castingLockRef.current = false;
+    challengeReqLockRef.current = false;
+    answerSubmitLockRef.current = false;
+    setCastingSlotId(null);
+    setRequestingChallenge(false);
+    setSubmittingAnswer(false);
+    setWindupActive(false);
+    setRecoveryActive(false);
+    setBlockingUi(false);
+    viewportRef.current?.setManualDefending(false);
+    viewportRef.current?.setVirtualMove(0, 0);
+    joystickPointerIdRef.current = null;
+    if (joystickKnobRef.current) {
+      joystickKnobRef.current.style.transform = 'translate3d(0px, 0px, 0)';
+    }
     setLocalPaused(false);
     setChallengeOutcome(null);
+    pendingAttackRef.current = null;
+    setPendingAttack(null);
     setPendingSubjectPromptSlot(null);
     setSelectedOptionIdx(null);
     setCameraDrawerOpen(false);
@@ -320,7 +381,7 @@ export function ArenaPage({
     setActiveMatch(null);
     setImmersiveBattle(false);
     onExitArenaFullscreen?.();
-  }, [onExitArenaFullscreen]);
+  }, [clearCombatTimers, onExitArenaFullscreen]);
 
   const showSuperToast = useCallback((title: string, detail: string) => {
     if (superToastTimerRef.current !== null) {
@@ -353,7 +414,49 @@ export function ArenaPage({
     [preferredSubjects],
   );
 
-  const effectivePaused = Boolean(activeMatch?.paused) || localPaused;
+  const effectivePaused =
+    Boolean(activeMatch?.paused) || localPaused || Boolean(pendingAttack);
+
+  const combatPhase = deriveArenaCombatPhase({
+    matchStatus: activeMatch?.status,
+    pendingQuestion: Boolean(
+      activeMatch?.pendingChallenge || pendingAttack || pendingSubjectPromptSlot,
+    ),
+    windupActive,
+    resolvingActive: submittingAnswer,
+    recoveryActive,
+  });
+
+  // Safety reset: never leave joystick or GUARD stuck active when pausing, answering a question, or ending a match
+  useEffect(() => {
+    const shouldRelease =
+      !activeMatch ||
+      activeMatch.status !== 'active' ||
+      effectivePaused ||
+      Boolean(activeMatch.pendingChallenge) ||
+      Boolean(pendingAttack) ||
+      Boolean(challengeOutcome) ||
+      Boolean(pendingSubjectPromptSlot);
+    if (!shouldRelease) return;
+    joystickPointerIdRef.current = null;
+    if (joystickKnobRef.current) {
+      joystickKnobRef.current.style.transform = 'translate3d(0px, 0px, 0)';
+    }
+    viewportRef.current?.setVirtualMove(0, 0);
+    setBlockingUi(false);
+    viewportRef.current?.setManualDefending(false);
+    if (!activeMatch || activeMatch.status !== 'active') {
+      clearCombatTimers();
+      setWindupActive(false);
+      setRecoveryActive(false);
+      setCastingSlotId(null);
+      pendingAttackRef.current = null;
+      setPendingAttack(null);
+      castingLockRef.current = false;
+      challengeReqLockRef.current = false;
+      answerSubmitLockRef.current = false;
+    }
+  }, [activeMatch, effectivePaused, pendingAttack, challengeOutcome, pendingSubjectPromptSlot, clearCombatTimers]);
 
   const loadArena = useCallback(async () => {
     setLoading(true);
@@ -559,8 +662,19 @@ export function ArenaPage({
     }
 
     battleStartLockRef.current = true;
+    clearCombatTimers();
+    castingLockRef.current = false;
+    challengeReqLockRef.current = false;
+    answerSubmitLockRef.current = false;
+    setCastingSlotId(null);
+    setRequestingChallenge(false);
+    setSubmittingAnswer(false);
+    setWindupActive(false);
+    setRecoveryActive(false);
     setError(null);
     setChallengeOutcome(null);
+    pendingAttackRef.current = null;
+    setPendingAttack(null);
     setPendingSubjectPromptSlot(null);
     setSelectedOptionIdx(null);
     setLocalPaused(false);
@@ -669,46 +783,87 @@ export function ArenaPage({
     };
   }, [activeMatch, effectivePaused]);
 
-  const handleCastAbility = async (slot: ArenaAbilitySlot) => {
-    if (
-      !activeMatch ||
-      activeMatch.status !== 'active' ||
-      effectivePaused ||
-      castingLockRef.current ||
-      challengeReqLockRef.current ||
-      requestingChallenge
-    ) {
+  const handleCastAbility = async (
+    slot: ArenaAbilitySlot,
+    event?: React.MouseEvent<HTMLButtonElement>,
+  ) => {
+    event?.stopPropagation();
+    const {dynamicCdMs} = renderAbilityStatus(slot);
+    const activeSubject = (activeMatch?.subject || '').trim();
+    const activeDifficulty = activeMatch?.questionDifficulty || 'Medium';
+
+    // Exact framework:
+    // A. Validate ability, cooldown, uses, match state, recovery & duplicate tap lock synchronously.
+    // B. Create one unique pendingAttackId, pause combat & opponent AI, and IMMEDIATELY display
+    //    the question interface BEFORE any attack animation, weapon movement, impact callback,
+    //    damage calculation, or server response.
+    const flow = beginAttackQuestionFlow({
+      gate: {
+        phase: combatPhase,
+        matchActive: Boolean(activeMatch && activeMatch.status === 'active'),
+        paused: effectivePaused,
+        hasPendingQuestion: Boolean(
+          activeMatch?.pendingChallenge || pendingAttackRef.current || pendingSubjectPromptSlot,
+        ),
+        hasOutcomeBanner: Boolean(challengeOutcome),
+        slotId: slot.slotId,
+        cooldownRemainingMs: dynamicCdMs,
+        maxUses: slot.maxUses,
+        usesUsed: slot.usesUsed,
+        distanceMeters,
+        rangeMeters: slot.rangeMeters,
+        recoveryEndsAtMs: recoveryUntilMsRef.current,
+      },
+      abilityName: slot.name,
+      tier: slot.tier,
+      damage: slot.damage,
+      isSuperpower: Boolean(slot.isSuperpower),
+      subject: activeSubject || 'Select Subject',
+      difficulty: activeDifficulty,
+      locked: Boolean(
+        castingLockRef.current || challengeReqLockRef.current || requestingChallenge || pendingAttackRef.current,
+      ),
+      onLock: (session) => {
+        castingLockRef.current = true;
+        pendingAttackRef.current = session;
+        setCastingSlotId(session.slotId);
+      },
+      onPauseCombat: () => {
+        viewportRef.current?.setVirtualMove(0, 0);
+        viewportRef.current?.setManualDefending(false);
+        setBlockingUi(false);
+      },
+      onOpenQuestionImmediately: (session) => {
+        setError(null);
+        setChallengeOutcome(null);
+        setSelectedOptionIdx(null);
+        setPendingAttack(session);
+      },
+    });
+
+    if (!flow.started) {
+      if (flow.reason === 'exhausted') {
+        setError(`${slot.name} has no uses left in this match.`);
+      } else if (flow.reason === 'cooldown') {
+        setError(`${slot.name} is cooling down (${(dynamicCdMs / 1000).toFixed(1)}s left).`);
+      } else if (flow.reason === 'recovery_active') {
+        setError('Recovering from cancelled attack — wait a moment.');
+      } else if (flow.reason === 'out_of_range') {
+        viewportRef.current?.showDamagePopup('opponent', 'Out of Range!', 'miss');
+        playArenaTone('miss', muted);
+        setError(
+          `Move closer for ${slot.name} (${distanceMeters.toFixed(1)}m / ${slot.rangeMeters.toFixed(1)}m range).`,
+        );
+      }
       return;
     }
 
-    const {onCooldown, exhausted, inRange, dynamicCdMs} = renderAbilityStatus(slot);
-    if (exhausted) {
-      setError(`${slot.name} has no uses left in this match.`);
-      return;
+    try {
+      await handleRequestChallenge(flow.token, undefined, flow.session);
+    } finally {
+      castingLockRef.current = false;
+      setCastingSlotId(null);
     }
-    if (onCooldown) {
-      setError(`${slot.name} is cooling down (${(dynamicCdMs / 1000).toFixed(1)}s left).`);
-      return;
-    }
-    if (!inRange) {
-      viewportRef.current?.showDamagePopup('opponent', 'Out of Range!', 'miss');
-      playArenaTone('miss', muted);
-      setError(`Move closer for ${slot.name} (${distanceMeters.toFixed(1)}m / ${slot.rangeMeters.toFixed(1)}m range).`);
-      return;
-    }
-
-    // Phase 1: Play immediate wind-up animation so every tap feels crisp & responsive
-    const playerAnim = getHeroAnimForSlot(activeMatch.heroId, slot.tier);
-    const isSuper = Boolean(slot.isSuperpower);
-    viewportRef.current?.triggerPlayerAnim(
-      playerAnim,
-      undefined,
-      isSuper ? '#D97706' : '#38BDF8',
-      true,
-    );
-
-    // Phase 3: Every normal attack (20/30/40 HP) and Superpower (50 HP) automatically opens a subject question
-    await handleRequestChallenge(slot.slotId);
   };
 
   const handleAiAttackWindow = useCallback(
@@ -773,25 +928,33 @@ export function ArenaPage({
   );
 
   const handleRequestChallenge = async (
-    slotId: string,
+    actionToken: ExplicitCombatActionToken,
     overrideSubject?: string,
+    attackSession?: PendingAttackSession,
   ) => {
+    if (!isCombatActionToken(actionToken)) {
+      return;
+    }
     if (
       !activeMatch ||
       activeMatch.status !== 'active' ||
+      activeMatch.pendingChallenge ||
       challengeReqLockRef.current ||
-      requestingChallenge ||
-      castingLockRef.current
+      requestingChallenge
     ) {
       return;
     }
 
+    const slotId = actionToken.slotId;
     const effectiveSubj = (overrideSubject || activeMatch.subject || '').trim();
     if (!effectiveSubj || effectiveSubj.toLowerCase() === 'select subject') {
+      pendingAttackRef.current = null;
+      setPendingAttack(null);
       setPendingSubjectPromptSlot(slotId);
       return;
     }
 
+    const activePendingId = attackSession?.pendingAttackId ?? pendingAttackRef.current?.pendingAttackId;
     challengeReqLockRef.current = true;
     setError(null);
     setChallengeOutcome(null);
@@ -811,6 +974,7 @@ export function ArenaPage({
           matchId: activeMatch.matchId,
           slotId,
           subject: effectiveSubj,
+          pendingAttackId: activePendingId,
           hx: pos?.hx,
           hz: pos?.hz,
           ox: pos?.ox,
@@ -821,13 +985,33 @@ export function ArenaPage({
         match?: ArenaMatchPublic;
         error?: string;
       };
+      // If user cancelled while the question was still loading, dismiss any server-created question and stay cancelled
+      if (activePendingId && pendingAttackRef.current?.pendingAttackId !== activePendingId) {
+        if (res.ok && data.match?.pendingChallenge) {
+          void fetch('/api/arena/challenge/dismiss', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({matchId: activeMatch.matchId}),
+          }).catch(() => {});
+        }
+        return;
+      }
       if (!res.ok || !data.match) {
+        pendingAttackRef.current = null;
+        setPendingAttack(null);
         setError(data.error || 'Could not load battle question.');
         return;
       }
       setActiveMatch(data.match);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to fetch challenge.');
+      if (!activePendingId || pendingAttackRef.current?.pendingAttackId === activePendingId) {
+        pendingAttackRef.current = null;
+        setPendingAttack(null);
+        setError(err instanceof Error ? err.message : 'Unable to fetch challenge.');
+      }
     } finally {
       challengeReqLockRef.current = false;
       setRequestingChallenge(false);
@@ -844,6 +1028,8 @@ export function ArenaPage({
     ) {
       return;
     }
+    const activePendingId =
+      pendingAttackRef.current?.pendingAttackId ?? activeMatch.pendingChallenge.pendingAttackId;
     answerSubmitLockRef.current = true;
     setSubmittingAnswer(true);
     setError(null);
@@ -858,6 +1044,7 @@ export function ArenaPage({
         body: JSON.stringify({
           matchId: activeMatch.matchId,
           challengeId: activeMatch.pendingChallenge.challengeId,
+          pendingAttackId: activePendingId,
           selectedIndex: selectedOptionIdx,
         }),
       });
@@ -872,6 +1059,8 @@ export function ArenaPage({
         return;
       }
 
+      pendingAttackRef.current = null;
+      setPendingAttack(null);
       setActiveMatch(data.match);
       setClockMs(Date.now());
       setMatchSyncedAtMs(Date.now());
@@ -885,6 +1074,7 @@ export function ArenaPage({
         setChallengeOutcome(null);
         setSelectedOptionIdx(null);
 
+        // C. CORRECT ANSWER: Server authorized attack once -> NOW play animation, VFX, impact & sound
         if (targetSlot) {
           const playerAnim = getHeroAnimForSlot(data.match.heroId, targetSlot.tier);
           const isSuper = Boolean(targetSlot.isSuperpower);
@@ -903,11 +1093,16 @@ export function ArenaPage({
                   : playerAnim === 'attack_super'
                     ? 380
                     : 260;
-            window.setTimeout(() => {
+            if (impactTimerRef.current !== null) {
+              window.clearTimeout(impactTimerRef.current);
+            }
+            const dmgDealt = data.outcome.damageDealt;
+            impactTimerRef.current = window.setTimeout(() => {
+              impactTimerRef.current = null;
               viewportRef.current?.triggerOpponentAnim('hit');
               viewportRef.current?.showDamagePopup(
                 'opponent',
-                `-${data.outcome!.damageDealt} HP`,
+                `-${dmgDealt} HP`,
                 isSuper ? 'super' : 'damage',
               );
               playArenaTone(isSuper ? 'super' : 'hit', muted);
@@ -929,9 +1124,11 @@ export function ArenaPage({
           playArenaTone('victory', muted);
         }
       } else {
-        // Confirmed rule: Wrong answer cancels the attack completely (0 damage) + short recovery cooldown
+        // C. INCORRECT ANSWER: cancel pending attack (0 damage, NO attack animation, NO Superpower use consumed) + 2.5s recovery
         viewportRef.current?.showDamagePopup('opponent', 'CANCELLED (0)', 'cancel');
+        setSelectedOptionIdx(null);
         setChallengeOutcome(data.outcome);
+        scheduleRecovery(data.outcome.recoveryCooldownMs ?? 2500);
         playArenaTone('miss', muted);
       }
     } catch (err) {
@@ -944,7 +1141,15 @@ export function ArenaPage({
 
   const handleDismissChallenge = async () => {
     if (!activeMatch) return;
+    pendingAttackRef.current = null;
+    setPendingAttack(null);
     setChallengeOutcome(null);
+    setSelectedOptionIdx(null);
+    setPendingSubjectPromptSlot(null);
+    setCastingSlotId(null);
+    setRequestingChallenge(false);
+    castingLockRef.current = false;
+    challengeReqLockRef.current = false;
     if (activeMatch.pendingChallenge) {
       try {
         const token = await getIdToken();
@@ -1095,6 +1300,16 @@ export function ArenaPage({
   const activeHeroId = activeMatch ? activeMatch.heroId : chosenHeroId;
   const activeHeroCfg = CHARACTER_BY_ID[activeHeroId] ?? CHARACTER_ROSTER[0];
   const activeHeroState = heroStatesById[activeHeroId];
+  const canStartBattle = Boolean(
+    !startingBattle && activeHeroState?.unlocked && chosenSubject.trim(),
+  );
+  const handleStartFightClick = (e?: React.MouseEvent<HTMLButtonElement>) => {
+    e?.stopPropagation();
+    if (battleStartLockRef.current || !canStartBattle) return;
+    onRequestArenaFullscreen?.();
+    setImmersiveBattle(true);
+    void handleStartBattle();
+  };
   const equippedAuraItem = arenaState?.equippedHeroAura
     ? SHOP_ITEM_BY_ID[arenaState.equippedHeroAura]
     : null;
@@ -1139,11 +1354,6 @@ export function ArenaPage({
   const opponentScore = activeMatch
     ? activeMatch.combatLog.filter((ev) => ev.actor === 'opponent' && ev.damage > 0).length
     : 0;
-
-  const nextLockedSuperpower = useMemo(
-    () => activeMatch?.abilities.find((s) => !s.unlocked) ?? null,
-    [activeMatch],
-  );
 
   const timerDisplay = activeMatch
     ? `${String(Math.floor(localTimeLeftSec / 60)).padStart(2, '0')}:${String(
@@ -1352,9 +1562,42 @@ export function ArenaPage({
                       </button>
                     ))}
                   </div>
-                  <span className="rounded-lg border border-slate-700 bg-[#101D3D] px-2.5 py-1 text-[11px] font-semibold text-amber-200">
-                    Drag 360° camera · {activeHeroCfg.name} vs {activeOpponentCfg?.name ?? 'Guardian'}
-                  </span>
+                  <div
+                    data-arena-control="start-fight-camera-row"
+                    className="flex max-w-full flex-nowrap items-center gap-2"
+                  >
+                    <button
+                      type="button"
+                      data-arena-control="start-fight-beside-camera"
+                      aria-busy={startingBattle}
+                      disabled={!canStartBattle}
+                      title={
+                        startingBattle
+                          ? 'Starting Fight...'
+                          : !activeHeroState?.unlocked
+                            ? `Unlock ${activeHeroCfg.name} First`
+                            : !chosenSubject.trim()
+                              ? 'Select a study subject below to Start Fight'
+                              : 'Start Fight'
+                      }
+                      onClick={handleStartFightClick}
+                      className="inline-flex min-h-[34px] shrink-0 cursor-pointer touch-manipulation items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-amber-200/70 bg-gradient-to-r from-amber-500 via-amber-400 to-orange-500 px-3 py-1.5 text-[11px] font-black uppercase tracking-wider text-slate-950 shadow-md shadow-amber-950/35 transition hover:from-amber-400 hover:to-orange-400 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-55"
+                    >
+                      {startingBattle ? (
+                        <span
+                          className="h-3.5 w-3.5 animate-spin rounded-full border-2 border-slate-950 border-t-transparent"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                      <span>{startingBattle ? 'Starting...' : '⚔ START FIGHT'}</span>
+                    </button>
+                    <span
+                      data-arena-control="drag-360-camera"
+                      className="min-w-0 truncate rounded-lg border border-slate-700 bg-[#101D3D] px-2.5 py-1.5 text-[11px] font-semibold text-amber-200"
+                    >
+                      Drag 360° camera · {activeHeroCfg.name} vs {activeOpponentCfg?.name ?? 'Guardian'}
+                    </span>
+                  </div>
                 </div>
               ) : null}
 
@@ -1752,51 +1995,51 @@ export function ArenaPage({
                       </div>
                     </div>
 
-                    {/* 3. UPPER-RIGHT ALERT BANNER: "! Answer the question to unlock Superpower!" */}
-                    {nextLockedSuperpower ? (
-                      <button
-                        type="button"
-                        onClick={() => void handleRequestChallenge(nextLockedSuperpower.slotId)}
-                        disabled={requestingChallenge}
-                        className="absolute top-14 right-2 z-20 flex max-w-[185px] cursor-pointer items-center gap-1.5 rounded-xl border-2 border-amber-400 bg-[#1B1308]/95 px-2 py-1.5 text-left shadow-xl transition hover:border-yellow-300 sm:top-18 sm:right-3 sm:max-w-[240px] sm:gap-2 sm:px-2.5 sm:py-2"
-                      >
-                        <AlertCircle className="h-4 w-4 shrink-0 text-amber-400 sm:h-5 sm:w-5" />
-                        <div className="text-[9px] leading-tight font-bold text-amber-100 sm:text-[11px]">
-                          Answer the question to unlock{' '}
-                          <span className="text-amber-300">{nextLockedSuperpower.name}</span>!
-                        </div>
-                      </button>
-                    ) : null}
+                    {/* Stale manual unlock banner intentionally removed: questions trigger strictly from the 5 explicit attack buttons */}
 
                     {/* 4. BOTTOM-LEFT: Virtual Directional Movement Joystick + Log/Guard */}
-                    <div className="absolute bottom-2 left-2 z-20 flex items-end gap-1.5 sm:bottom-3 sm:left-3 sm:gap-2.5">
+                    <div
+                      className="absolute bottom-2 left-2 z-20 flex items-end gap-1.5 sm:bottom-3 sm:left-3 sm:gap-2.5"
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       <button
                         type="button"
-                        onClick={() => setLogDrawerOpen((o) => !o)}
+                        data-arena-control="combat-log-toggle"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setLogDrawerOpen((o) => !o);
+                        }}
                         aria-label="Toggle Combat Log"
-                        className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-slate-500/70 bg-[#081124]/92 text-slate-200 shadow-lg hover:border-amber-400 sm:h-11 sm:w-11"
+                        className="flex h-9 w-9 touch-manipulation cursor-pointer items-center justify-center rounded-full border border-slate-500/70 bg-[#081124]/92 text-slate-200 shadow-lg hover:border-amber-400 sm:h-11 sm:w-11"
                       >
                         <MessageSquare className="h-4 w-4" />
                       </button>
 
                       <div
                         ref={joystickBaseRef}
+                        data-arena-control="joystick"
                         onPointerDown={(e) => {
                           e.preventDefault();
+                          e.stopPropagation();
                           joystickPointerIdRef.current = e.pointerId;
                           (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
                           updateJoystickFromPointer(e.clientX, e.clientY);
                         }}
                         onPointerMove={(e) => {
+                          e.stopPropagation();
                           if (joystickPointerIdRef.current !== e.pointerId) return;
                           updateJoystickFromPointer(e.clientX, e.clientY);
                         }}
                         onPointerUp={(e) => {
+                          e.stopPropagation();
                           if (joystickPointerIdRef.current === e.pointerId) {
                             resetJoystick();
                           }
                         }}
-                        onPointerCancel={resetJoystick}
+                        onPointerCancel={(e) => {
+                          e.stopPropagation();
+                          resetJoystick();
+                        }}
                         className="relative flex h-20 w-20 touch-none select-none items-center justify-center rounded-full border-2 border-sky-300/70 bg-[#081124]/88 shadow-2xl sm:h-24 sm:w-24 lg:h-28 lg:w-28"
                         aria-label="Movement Joystick"
                       >
@@ -1814,20 +2057,25 @@ export function ArenaPage({
 
                       <button
                         type="button"
+                        data-arena-control="guard"
                         onPointerDown={(e) => {
                           e.preventDefault();
+                          e.stopPropagation();
                           setBlockingUi(true);
                           viewportRef.current?.setManualDefending(true);
                         }}
-                        onPointerUp={() => {
+                        onPointerUp={(e) => {
+                          e.stopPropagation();
                           setBlockingUi(false);
                           viewportRef.current?.setManualDefending(false);
                         }}
-                        onPointerLeave={() => {
+                        onPointerLeave={(e) => {
+                          e.stopPropagation();
                           setBlockingUi(false);
                           viewportRef.current?.setManualDefending(false);
                         }}
-                        onPointerCancel={() => {
+                        onPointerCancel={(e) => {
+                          e.stopPropagation();
                           setBlockingUi(false);
                           viewportRef.current?.setManualDefending(false);
                         }}
@@ -1843,10 +2091,10 @@ export function ArenaPage({
                       </button>
                     </div>
 
-                    {/* Non-blocking Superpower Activation & Explanation Banner */}
+                    {/* Non-blocking Superpower Activation & Explanation Banner (never intercepts taps) */}
                     {superToast ? (
                       <div className="pointer-events-none absolute right-3 bottom-24 left-3 z-20 flex justify-center sm:bottom-20">
-                        <div className="pointer-events-auto max-w-md rounded-xl border-2 border-amber-400 bg-[#081124]/96 px-3.5 py-2 text-center shadow-2xl">
+                        <div className="pointer-events-none max-w-md rounded-xl border-2 border-amber-400 bg-[#081124]/96 px-3.5 py-2 text-center shadow-2xl">
                           <div className="text-xs font-black text-amber-300">{superToast.title}</div>
                           <div className="mt-0.5 text-[11px] leading-snug text-slate-200">
                             {superToast.detail}
@@ -1866,9 +2114,12 @@ export function ArenaPage({
                     </div>
 
                     {/* 6. BOTTOM-RIGHT MOBA ACTION ARC: 20/30/40 HP Attacks + 50 HP Superpowers + Dedicated Gada Attack for Bhima + Jump */}
-                    <div className="absolute right-2 bottom-2 z-20 flex flex-col items-end gap-1 sm:right-3 sm:bottom-3 sm:gap-2">
+                    <div
+                      className="absolute right-2 bottom-2 z-20 flex flex-col items-end gap-1.5 sm:right-3 sm:bottom-3 sm:gap-2"
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       {/* 4 Radial Ability Buttons (30 HP, 40 HP, 50 HP Super 1, 50 HP Super 2) */}
-                      <div className="flex flex-nowrap items-end justify-end gap-1 sm:flex-wrap sm:gap-1.5 lg:gap-2">
+                      <div className="flex flex-nowrap items-end justify-end gap-1.5 sm:flex-wrap lg:gap-2">
                         {secondarySlots.map((slot) => {
                           const {dynamicCdMs, onCooldown, exhausted, inRange} =
                             renderAbilityStatus(slot);
@@ -1879,17 +2130,19 @@ export function ArenaPage({
                             <button
                               key={slot.slotId}
                               type="button"
+                              data-arena-control={`attack-${slot.slotId}`}
                               disabled={
+                                combatPhase !== 'IDLE' ||
                                 Boolean(castingSlotId) ||
                                 requestingChallenge ||
                                 effectivePaused ||
                                 onCooldown ||
                                 exhausted
                               }
-                              onClick={() => void handleCastAbility(slot)}
+                              onClick={(e) => void handleCastAbility(slot, e)}
                               title={`${slot.name} (${slot.damage} HP${usesLeft !== null ? ` · ${usesLeft} left` : ''}${!inRange ? ' · Move closer' : ''})`}
                               className={cn(
-                                'relative flex h-11 w-11 cursor-pointer flex-col items-center justify-center rounded-full border-2 text-center shadow-xl transition active:scale-95 sm:h-13 sm:w-13 lg:h-14 lg:w-14',
+                                'relative flex h-11 w-11 touch-manipulation cursor-pointer flex-col items-center justify-center rounded-full border-2 text-center shadow-xl transition active:scale-95 sm:h-13 sm:w-13 lg:h-14 lg:w-14',
                                 exhausted || onCooldown
                                   ? 'cursor-not-allowed border-slate-600 bg-[#0A1326]/92 text-slate-400'
                                   : !inRange
@@ -1913,7 +2166,7 @@ export function ArenaPage({
                                 {slot.damage}HP
                               </span>
                               {usesLeft !== null && !exhausted ? (
-                                <span className="absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full border border-amber-300 bg-[#081124] px-1 text-[8px] font-black text-amber-200 tabular-nums">
+                                <span className="pointer-events-none absolute -top-1 -right-1 flex h-4 min-w-[16px] items-center justify-center rounded-full border border-amber-300 bg-[#081124] px-1 text-[8px] font-black text-amber-200 tabular-nums">
                                   {usesLeft}
                                 </span>
                               ) : null}
@@ -1923,16 +2176,18 @@ export function ArenaPage({
                       </div>
 
                       {/* Primary Attack Button (Dedicated GADA ATTACK for Bhima) + Jump Button */}
-                      <div className="flex items-end gap-1.5 sm:gap-2">
+                      <div className="flex items-end gap-2">
                         <button
                           type="button"
-                          disabled={effectivePaused}
-                          onClick={() => {
+                          data-arena-control="jump"
+                          disabled={effectivePaused || Boolean(activeMatch.pendingChallenge)}
+                          onClick={(e) => {
+                            e.stopPropagation();
                             viewportRef.current?.triggerJump();
                             playArenaTone('jump', muted);
                           }}
                           aria-label="Jump"
-                          className="flex h-10 w-10 cursor-pointer flex-col items-center justify-center rounded-full border-2 border-slate-300/75 bg-[#0D1A37]/94 text-[9px] font-black text-white shadow-xl hover:border-amber-300 disabled:opacity-50 sm:h-12 sm:w-12 sm:text-[10px]"
+                          className="flex h-10 w-10 touch-manipulation cursor-pointer flex-col items-center justify-center rounded-full border-2 border-slate-300/75 bg-[#0D1A37]/94 text-[9px] font-black text-white shadow-xl hover:border-amber-300 disabled:opacity-50 sm:h-12 sm:w-12 sm:text-[10px]"
                         >
                           <Zap className="h-3.5 w-3.5 text-sky-300 sm:h-4 sm:w-4" />
                           <span>Jump</span>
@@ -1941,16 +2196,18 @@ export function ArenaPage({
                         {basicSlot ? (
                           <button
                             type="button"
+                            data-arena-control={activeHeroId === 'bhima' ? 'attack-gada' : 'attack-basic'}
                             disabled={
+                              combatPhase !== 'IDLE' ||
                               Boolean(castingSlotId) ||
                               requestingChallenge ||
                               effectivePaused ||
                               renderAbilityStatus(basicSlot).onCooldown
                             }
-                            onClick={() => void handleCastAbility(basicSlot)}
+                            onClick={(e) => void handleCastAbility(basicSlot, e)}
                             aria-label={`${basicSlot.name} (${basicSlot.damage} HP)`}
                             className={cn(
-                              'flex h-14 cursor-pointer flex-col items-center justify-center rounded-full border-3 text-white shadow-2xl transition active:scale-95 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-55 sm:h-16',
+                              'flex h-14 touch-manipulation cursor-pointer flex-col items-center justify-center rounded-full border-3 text-white shadow-2xl transition active:scale-95 hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-55 sm:h-16',
                               activeHeroId === 'bhima'
                                 ? 'w-16 border-amber-300 bg-gradient-to-br from-amber-600 via-orange-700 to-amber-900 sm:w-20'
                                 : 'w-14 border-sky-300 bg-gradient-to-br from-sky-600 to-blue-800 sm:w-16',
@@ -2014,7 +2271,7 @@ export function ArenaPage({
 
                 {/* PAUSE MENU OVERLAY */}
                 {activeMatch && activeMatch.status === 'active' && localPaused && !activeMatch.pendingChallenge && !challengeOutcome ? (
-                  <div className="absolute inset-0 z-30 flex items-center justify-center overflow-y-auto bg-[#060D1E]/90 p-3">
+                  <div className="absolute inset-0 z-[35] flex items-center justify-center overflow-y-auto bg-[#060D1E]/90 p-3">
                     <div className="my-auto max-h-full w-full max-w-sm overflow-y-auto rounded-2xl border-2 border-amber-400 bg-[#0D1A37] p-4 text-center shadow-2xl sm:p-5">
                       <h2 className="font-display text-xl font-black uppercase tracking-wider text-amber-300">
                         Coliseum Paused
@@ -2110,7 +2367,7 @@ export function ArenaPage({
 
                 {/* END-OF-MATCH VICTORY / DEFEAT OVERLAY (Same 3D Characters Posing in Background!) */}
                 {activeMatch && activeMatch.status !== 'active' ? (
-                  <div className="absolute inset-0 z-20 flex items-center justify-center overflow-y-auto bg-[#060D1E]/85 p-3">
+                  <div className="absolute inset-0 z-30 flex items-center justify-center overflow-y-auto bg-[#060D1E]/85 p-3">
                     <div className="my-auto max-h-full w-full max-w-md overflow-y-auto rounded-2xl border-2 border-amber-400 bg-[#0D1A37] p-4 text-center shadow-2xl sm:p-6">
                       <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border-2 border-amber-400 bg-amber-500/20 sm:h-14 sm:w-14">
                         {activeMatch.status === 'victory' ? (
@@ -2187,15 +2444,6 @@ export function ArenaPage({
                   <span className="truncate font-semibold text-slate-300">
                     {activeMatch.subject} · {activeMatch.questionDifficulty}
                   </span>
-                  {nextLockedSuperpower ? (
-                    <button
-                      type="button"
-                      onClick={() => void handleRequestChallenge(nextLockedSuperpower.slotId)}
-                      className="shrink-0 cursor-pointer rounded-lg border border-amber-400 bg-amber-500/20 px-2.5 py-1 font-bold text-amber-200"
-                    >
-                      Unlock {nextLockedSuperpower.name}
-                    </button>
-                  ) : null}
                 </div>
               ) : null}
             </section>
@@ -2363,16 +2611,11 @@ export function ArenaPage({
                   {/* Start Battle CTA */}
                   <button
                     type="button"
+                    data-arena-control="start-fight-primary"
                     aria-busy={startingBattle}
-                    disabled={startingBattle || !activeHeroState?.unlocked || !chosenSubject.trim()}
-                    onClick={() => {
-                      if (!startingBattle && activeHeroState?.unlocked && chosenSubject.trim()) {
-                        onRequestArenaFullscreen?.();
-                        setImmersiveBattle(true);
-                      }
-                      void handleStartBattle();
-                    }}
-                    className="flex min-h-[52px] w-full cursor-pointer items-center justify-center gap-2.5 rounded-2xl border border-amber-200/60 bg-gradient-to-r from-amber-500 via-amber-400 to-orange-500 px-6 py-3.5 text-base font-black uppercase tracking-wider text-slate-950 shadow-xl shadow-amber-950/40 transition hover:from-amber-400 hover:to-orange-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-55"
+                    disabled={!canStartBattle}
+                    onClick={handleStartFightClick}
+                    className="flex min-h-[52px] w-full cursor-pointer touch-manipulation items-center justify-center gap-2.5 rounded-2xl border border-amber-200/60 bg-gradient-to-r from-amber-500 via-amber-400 to-orange-500 px-6 py-3.5 text-base font-black uppercase tracking-wider text-slate-950 shadow-xl shadow-amber-950/40 transition hover:from-amber-400 hover:to-orange-400 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-55"
                   >
                     {startingBattle ? (
                       <span
@@ -2403,8 +2646,12 @@ export function ArenaPage({
                       </h2>
                       <button
                         type="button"
-                        onClick={() => setShow3DShowcaseInLobby((s) => !s)}
-                        className="cursor-pointer rounded-lg border border-sky-400/50 bg-[#101D3D] px-2.5 py-1 text-[11px] font-bold text-sky-200 hover:border-amber-400"
+                        data-arena-control="inspect-360-model"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setShow3DShowcaseInLobby((s) => !s);
+                        }}
+                        className="inline-flex min-h-[34px] shrink-0 cursor-pointer touch-manipulation items-center justify-center whitespace-nowrap rounded-lg border border-sky-400/50 bg-[#101D3D] px-2.5 py-1.5 text-[11px] font-bold text-sky-200 transition hover:border-amber-400"
                       >
                         {show3DShowcaseInLobby ? 'Hide 360° Pedestal' : 'Inspect 360° 3D Model'}
                       </button>
@@ -2777,9 +3024,14 @@ export function ArenaPage({
               <button
                 type="button"
                 disabled={!inMatchSubjectPick.trim()}
-                onClick={() => {
-                  const slotId = pendingSubjectPromptSlot;
-                  void handleRequestChallenge(slotId, inMatchSubjectPick);
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const token = createCombatActionToken(pendingSubjectPromptSlot);
+                  if (!token) {
+                    setPendingSubjectPromptSlot(null);
+                    return;
+                  }
+                  void handleRequestChallenge(token, inMatchSubjectPick);
                 }}
                 className="cursor-pointer rounded-xl bg-amber-500 px-4 py-2 text-xs font-black uppercase text-slate-950 disabled:opacity-50"
               >
@@ -2790,14 +3042,56 @@ export function ArenaPage({
         </div>
       ) : null}
 
-      {/* ON-DEMAND SUPERPOWER CHALLENGE & EXPLANATION MODAL (Solid dark UI, never auto-interrupts) */}
-      {activeMatch?.pendingChallenge || challengeOutcome ? (
+      {/* ON-DEMAND SUPERPOWER CHALLENGE & EXPLANATION MODAL (Opens IMMEDIATELY on attack tap, before any animation or server wait) */}
+      {activeMatch?.pendingChallenge || pendingAttack || challengeOutcome ? (
         <div
           data-arena-modal="true"
+          data-pending-attack-id={pendingAttack?.pendingAttackId ?? activeMatch?.pendingChallenge?.pendingAttackId ?? ''}
           className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#040915]/92 p-3 sm:p-4"
         >
           <div className="my-auto max-h-full w-full max-w-lg overflow-y-auto rounded-2xl border-2 border-amber-400 bg-[#0B152C] p-4 shadow-2xl sm:p-5">
-            {activeMatch?.pendingChallenge ? (
+            {pendingAttack && !activeMatch?.pendingChallenge ? (
+              <>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-2.5 py-1 text-[11px] font-black uppercase tracking-wider text-amber-300">
+                    <Sparkles className="h-3.5 w-3.5" />
+                    <span>
+                      {pendingAttack.abilityName} (
+                      {pendingAttack.isSuperpower ? '50 HP SUPER' : `${pendingAttack.damage} HP`})
+                    </span>
+                  </span>
+                  <span className="rounded-lg border border-slate-700 bg-[#081023] px-2 py-1 text-[11px] font-bold text-sky-300">
+                    {pendingAttack.subject} · {pendingAttack.difficulty}
+                  </span>
+                </div>
+
+                <div className="mt-5 flex flex-col items-center justify-center rounded-xl border border-slate-700/80 bg-[#081023] px-4 py-8 text-center">
+                  <div
+                    className="h-8 w-8 animate-spin rounded-full border-3 border-amber-400 border-t-transparent"
+                    aria-hidden="true"
+                  />
+                  <p className="mt-3 text-sm font-bold text-slate-100">
+                    Loading your {pendingAttack.subject} question...
+                  </p>
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    Combat paused — answer correctly to unleash {pendingAttack.abilityName}.
+                  </p>
+                </div>
+
+                <div className="mt-5 flex items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleDismissChallenge()}
+                    className="cursor-pointer rounded-xl border border-slate-600 bg-[#122146] px-3.5 py-2 text-xs font-bold text-slate-300 hover:border-slate-400"
+                  >
+                    Cancel Attack
+                  </button>
+                  <span className="text-[11px] font-semibold text-amber-200/80">
+                    Awaiting question…
+                  </span>
+                </div>
+              </>
+            ) : activeMatch?.pendingChallenge ? (
               <>
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500/20 px-2.5 py-1 text-[11px] font-black uppercase tracking-wider text-amber-300">

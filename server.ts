@@ -171,6 +171,7 @@ interface ServerArenaQuestion {
 
 interface ServerArenaPendingChallenge extends ServerArenaQuestion {
   challengeId: string;
+  pendingAttackId?: string;
   slotId: string;
   tier: ArenaAbilityTier;
   abilityName: string;
@@ -3303,6 +3304,7 @@ async function startServer() {
     const pending = match.pendingChallenge
       ? {
           challengeId: match.pendingChallenge.challengeId,
+          pendingAttackId: match.pendingChallenge.pendingAttackId,
           slotId: match.pendingChallenge.slotId,
           tier: match.pendingChallenge.tier,
           abilityName: match.pendingChallenge.abilityName,
@@ -4317,12 +4319,20 @@ async function startServer() {
         usedQuestionHashes: match.usedQuestionHashes,
       });
 
+      const rawAttackId =
+        typeof body.pendingAttackId === 'string' ? body.pendingAttackId.trim() : '';
+      const pendingAttackId =
+        rawAttackId && SAFE_ID_PATTERN.test(rawAttackId)
+          ? rawAttackId
+          : `atk_${crypto.randomBytes(8).toString('hex')}`;
+
       const pausedAt = Date.now();
       match.pausedAtMs = pausedAt;
       match.usedQuestionHashes.push(shortHash(generated.question.prompt.toLowerCase()));
       match.pendingChallenge = {
         ...generated.question,
         challengeId: `chq_${crypto.randomBytes(8).toString('hex')}`,
+        pendingAttackId,
         slotId: targetSlot.slotId,
         tier: targetSlot.tier,
         abilityName: targetSlot.name,
@@ -4377,6 +4387,16 @@ async function startServer() {
       }
       if (!match.pendingChallenge || match.pendingChallenge.challengeId !== challengeId) {
         res.status(409).json({error: 'This question has already been answered or closed.'});
+        return;
+      }
+      const submittedAttackId =
+        typeof body.pendingAttackId === 'string' ? body.pendingAttackId.trim() : '';
+      if (
+        submittedAttackId &&
+        match.pendingChallenge.pendingAttackId &&
+        submittedAttackId !== match.pendingChallenge.pendingAttackId
+      ) {
+        res.status(409).json({error: 'Pending attack ID does not match active question.'});
         return;
       }
 
@@ -4470,6 +4490,7 @@ async function startServer() {
       res.json({
         outcome: {
           challengeId: challenge.challengeId,
+          pendingAttackId: challenge.pendingAttackId,
           slotId: challenge.slotId,
           abilityName: challenge.abilityName,
           isCorrect,
@@ -5035,6 +5056,45 @@ async function startServer() {
     } catch {
       res.status(500).json({error: 'Could not load PvP stats right now.'});
     }
+  });
+
+  // Never let missing GLB assets fall through to Vite/Express SPA index.html fallback (200 text/html).
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      next();
+      return;
+    }
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(req.path || '');
+    } catch {
+      res.status(400).json({error: 'Invalid asset path.'});
+      return;
+    }
+    if (!/^\/assets\/.+\.glb$/i.test(decodedPath) || decodedPath.includes('\0')) {
+      next();
+      return;
+    }
+    const relPath = decodedPath.slice(1); // strip leading "/"
+    const baseDirs =
+      process.env.NODE_ENV !== 'production'
+        ? [path.resolve(process.cwd(), 'public'), path.resolve(process.cwd(), 'dist')]
+        : [path.resolve(process.cwd(), 'dist'), path.resolve(process.cwd(), 'public')];
+    const found = baseDirs.some((baseDir) => {
+      const candidate = path.resolve(baseDir, relPath);
+      if (!candidate.startsWith(baseDir + path.sep)) return false;
+      try {
+        return fs.statSync(candidate).isFile();
+      } catch {
+        return false;
+      }
+    });
+    if (!found) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).json({error: 'GLB asset is not present on server.'});
+      return;
+    }
+    next();
   });
 
   if (process.env.NODE_ENV !== 'production') {

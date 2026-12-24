@@ -403,6 +403,7 @@ export interface ArenaCombatEvent {
 
 export interface ArenaSuperpowerChallengePublic {
   challengeId: string;
+  pendingAttackId?: string;
   slotId: string;
   tier: ArenaAbilityTier;
   abilityName: string;
@@ -416,6 +417,7 @@ export interface ArenaSuperpowerChallengePublic {
 
 export interface ArenaChallengeOutcome {
   challengeId: string;
+  pendingAttackId?: string;
   slotId: string;
   abilityName: string;
   isCorrect: boolean;
