@@ -1,5 +1,6 @@
 import React from 'react';
 import {BotBrainLogo, RetroButton, RetroCard} from '@/src/components/ui/Primitives';
+import {reportClientError} from '@/src/lib/errorTracker';
 
 interface ErrorBoundaryProps {
   children: React.ReactNode;
@@ -37,6 +38,10 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, State> {
 
   componentDidCatch(error: Error) {
     console.error('Application ErrorBoundary caught:', error);
+    reportClientError(error, {
+      source: 'ErrorBoundary',
+      severity: this.props.variant === 'full' ? 'fatal' : 'error',
+    });
   }
 
   private handleRetry = () => {

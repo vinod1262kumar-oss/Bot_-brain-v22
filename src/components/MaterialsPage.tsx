@@ -27,6 +27,7 @@ import {
   RetroButton,
   RetroCard,
 } from '@/src/components/ui/Primitives';
+import {useToast} from '@/src/components/ui/ToastProvider';
 import {
   OperationType,
   db,
@@ -65,6 +66,7 @@ export function MaterialsPage({
   onAddCustomSubject,
   onRefreshData,
 }: MaterialsPageProps) {
+  const {showToast} = useToast();
   const [subject, setSubject] = useState<string>(profile.preferredSubjects[0] || 'General');
   const [showSubjectAdder, setShowSubjectAdder] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -243,20 +245,40 @@ export function MaterialsPage({
         });
 
         setSuccessMsg(`"${uploaded.fileName}" uploaded! Open it in AI Tutor to earn +15 XP for an AI-assisted study session.`);
+        showToast({
+          key: `material-upload-${uploaded.materialId}`,
+          variant: 'success',
+          title: 'Study material uploaded',
+          description: `"${uploaded.fileName}" is ready in your private library.`,
+        });
         await onRefreshData();
       } catch (fsErr) {
+        const msg = getFriendlyFirestoreMessage(fsErr);
         if (isNetworkOrOfflineError(fsErr)) {
-          setError(getFriendlyFirestoreMessage(fsErr));
+          setError(msg);
         } else {
           try {
             handleFirestoreError(fsErr, OperationType.CREATE, `users/${profile.uid}/materials/${uploaded.materialId}`);
           } catch {
-            setError(getFriendlyFirestoreMessage(fsErr));
+            setError(msg);
           }
         }
+        showToast({
+          key: 'material-upload-fs-error',
+          variant: 'error',
+          title: 'Could not save material metadata',
+          description: msg,
+        });
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Upload failed.');
+      const msg = err instanceof Error ? err.message : 'Upload failed.';
+      setError(msg);
+      showToast({
+        key: 'material-upload-error',
+        variant: 'error',
+        title: 'Upload failed',
+        description: msg,
+      });
     } finally {
       setUploading(false);
       setTimeout(() => setUploadProgress(0), 600);
@@ -310,16 +332,34 @@ export function MaterialsPage({
     setError(null);
     try {
       const token = await getIdToken();
-      await fetch(`/api/materials/${encodeURIComponent(materialToDelete.id)}`, {
+      const deleteRes = await fetch(`/api/materials/${encodeURIComponent(materialToDelete.id)}`, {
         method: 'DELETE',
         headers: {Authorization: `Bearer ${token}`},
       });
+      if (!deleteRes.ok && deleteRes.status !== 404) {
+        const data = (await deleteRes.json().catch(() => ({}))) as {error?: string};
+        throw new Error(data.error || 'Could not delete the uploaded file from the server.');
+      }
       await deleteDoc(doc(db, 'users', profile.uid, 'materials', materialToDelete.id));
-      setSuccessMsg(`Removed "${materialToDelete.fileName}".`);
+      const removedName = materialToDelete.fileName;
+      setSuccessMsg(`Removed "${removedName}".`);
+      showToast({
+        key: `material-deleted-${materialToDelete.id}`,
+        variant: 'info',
+        title: 'Study material removed',
+        description: `"${removedName}" was permanently deleted.`,
+      });
       setMaterialToDelete(null);
       await onRefreshData();
     } catch (err) {
-      setError(getFriendlyFirestoreMessage(err));
+      const msg = err instanceof Error && !('code' in err) ? err.message : getFriendlyFirestoreMessage(err);
+      setError(msg);
+      showToast({
+        key: 'material-delete-error',
+        variant: 'error',
+        title: 'Could not remove material',
+        description: msg,
+      });
     } finally {
       setDeleting(false);
     }

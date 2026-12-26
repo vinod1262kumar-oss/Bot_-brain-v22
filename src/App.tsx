@@ -51,6 +51,13 @@ import {
   RetroButton,
   RetroCard,
 } from '@/src/components/ui/Primitives';
+import {ToastProvider, useToast} from '@/src/components/ui/ToastProvider';
+import {
+  DEFAULT_FEATURE_FLAGS,
+  fetchFeatureFlags,
+  isRouteEnabledByFlags,
+  type FeatureFlagsMap,
+} from '@/src/lib/featureFlags';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function lazyWithRetry<T extends ComponentType<any>>(loader: () => Promise<{default: T}>) {
@@ -291,8 +298,45 @@ function BotBrainApp() {
 
   // Fight Arena automatic fullscreen + landscape orientation tracking
   const [arenaOrientationLocked, setArenaOrientationLocked] = useState(false);
+  const [featureFlags, setFeatureFlags] = useState<FeatureFlagsMap>(DEFAULT_FEATURE_FLAGS);
+  const {showToast} = useToast();
   const activeRouteRef = useRef<AppRoute>('dashboard');
   const arenaOwnedFullscreenRef = useRef(false);
+
+  useEffect(() => {
+    let active = true;
+    void fetchFeatureFlags().then((flags) => {
+      if (active) setFeatureFlags(flags);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleOffline = () => {
+      showToast({
+        key: 'network-offline',
+        variant: 'warning',
+        title: 'You are offline',
+        description: 'Changes will sync once your connection returns.',
+      });
+    };
+    const handleOnline = () => {
+      showToast({
+        key: 'network-online',
+        variant: 'success',
+        title: 'Back online',
+        description: 'Your connection has been restored.',
+      });
+    };
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [showToast]);
   const arenaLockedOrientationRef = useRef(false);
   const arenaFullscreenAttemptRef = useRef(0);
 
@@ -1207,7 +1251,7 @@ function BotBrainApp() {
     {id: 'visual' as const, label: 'Visual Explorer', icon: Lightbulb},
     {id: 'materials' as const, label: 'Study Materials', icon: FileText},
     {id: 'history' as const, label: 'Learning History', icon: History},
-  ];
+  ].filter((item) => isRouteEnabledByFlags(item.id, featureFlags));
 
   const heroesNav = [
     {id: 'characters' as const, label: 'Character Collection', icon: Shield},
@@ -1215,7 +1259,7 @@ function BotBrainApp() {
     {id: 'arena' as const, label: 'Fight Arena', icon: Swords},
     {id: 'royale' as const, label: 'Lucky Royale', icon: Crown},
     {id: 'shop' as const, label: 'Virtual Shop', icon: ShoppingBag},
-  ];
+  ].filter((item) => isRouteEnabledByFlags(item.id, featureFlags));
 
   const renderSidebarContent = () => (
     <div className="flex h-full flex-col justify-between p-5">
@@ -1433,6 +1477,28 @@ function BotBrainApp() {
       <p className="text-sm font-bold tracking-wide">Loading Arena Experience...</p>
     </div>
   );
+
+  // Non-destructive guard if an optional module is temporarily disabled via feature flags
+  if (!isRouteEnabledByFlags(activeRoute, featureFlags)) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#ECEAE5] p-6">
+        <RetroCard className="w-full max-w-md p-7 text-center">
+          <div className="mb-4 flex justify-center">
+            <BotBrainLogo />
+          </div>
+          <h1 className="font-display text-xl font-bold text-[#1E1D1B]">
+            Module temporarily paused
+          </h1>
+          <p className="mt-2 text-sm text-[#5C5851]">
+            {ROUTE_TITLES[activeRoute]} is currently turned off for maintenance. All of your saved progress and study data remain safely stored.
+          </p>
+          <div className="mt-6 flex justify-center">
+            <RetroButton onClick={() => navigate('dashboard')}>Back to Dashboard</RetroButton>
+          </div>
+        </RetroCard>
+      </div>
+    );
+  }
 
   // Separate cinematic dark navy & gold presentation for Functions 8-12
   if (activeRoute === 'characters') {
@@ -1776,7 +1842,9 @@ function BotBrainApp() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <BotBrainApp />
+      <ToastProvider>
+        <BotBrainApp />
+      </ToastProvider>
     </ErrorBoundary>
   );
 }

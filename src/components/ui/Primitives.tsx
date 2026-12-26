@@ -109,7 +109,7 @@ export function FormField({label, htmlFor, hint, error, required, children}: For
       {children}
       {hint && !error ? <p className="text-xs text-[#5C5851]">{hint}</p> : null}
       {error ? (
-        <p role="alert" className="text-xs font-semibold text-[#B91C1C]">
+        <p id={htmlFor ? `${htmlFor}-error` : undefined} role="alert" className="text-xs font-semibold text-[#B91C1C]">
           {error}
         </p>
       ) : null}

@@ -3,10 +3,15 @@ import type {ArenaAbilitySlot} from '@/src/lib/types';
 import {
   CHARACTER_GLB_MANIFEST,
   disposeClonedGlbInstance,
+  getGlbFailure,
   hasEmbeddedWeaponNode,
   instantiateClonedGlbCharacter,
+  isGlbCached,
+  isRequiredGlbHero,
   preloadCharacterGlb,
+  retryCharacterGlb,
   type AnimSourceKind,
+  type CachedGlbEntry,
   type WeaponSocketConfig,
 } from './glbLoader';
 import {
@@ -15,17 +20,32 @@ import {
   createBhimaSuperpowerVfx,
   type SuperpowerVfxHandle,
 } from './bhimaProceduralAnim';
+import {applyProceduralMaterialClass} from './pbrMaterials';
+import {
+  SHRI_RAM_CLIP_SPECS,
+  attachShriRamBowAndArrowController,
+  buildShriRamMixamoOverrideClips,
+  createShriRamSuperpowerVfx,
+  type ShriRamBowControllerHandle,
+  type ShriRamSuperpowerMode,
+  type ShriRamSuperpowerVfxHandle,
+} from './shriRamProceduralAnim';
+import {SHARED_DEFEAT_DURATION_SEC} from './sharedDefeatAnim';
+import {createCharacterDefeatVfx, type CharacterDefeatVfxHandle} from './defeatVfx';
 
 export type CharacterAnimState =
   | 'idle'
   | 'walk'
   | 'run'
   | 'intro'
+  | 'bow_aim'
   | 'attack_basic'
   | 'attack_super'
   | 'superpower_1'
   | 'superpower_2'
+  | 'superpower_3'
   | 'jump'
+  | 'landing'
   | 'defend'
   | 'hit'
   | 'victory'
@@ -337,18 +357,27 @@ function createHeroFaceTexture(spec: HeroAppearanceSpec): THREE.CanvasTexture {
   return tex;
 }
 
+export interface CharacterModelLoadState {
+  status: 'loading' | 'ready' | 'error';
+  stage?: string;
+  detail?: string;
+}
+
 export interface ArticulatedCharacterRig {
   root: THREE.Group;
   headAnchor: THREE.Group;
   setAnimState: (state: CharacterAnimState, durationSec?: number) => void;
   getAnimState: () => CharacterAnimState;
   getAnimationSources: () => Record<string, AnimSourceKind>;
+  getModelLoadState: () => CharacterModelLoadState;
+  retryModelLoad: () => void;
   triggerJump: () => boolean;
   isJumping: () => boolean;
   setShieldActive: (active: boolean) => void;
   setFirstPersonHidden: (hidden: boolean) => void;
   getEyeHeight: () => number;
-  update: (elapsedSec: number, dt: number) => void;
+  getWeaponTipWorldPos: (out: THREE.Vector3) => boolean;
+  update: (elapsedSec: number, dt: number, targetWorldPos?: THREE.Vector3 | null) => void;
   dispose: () => void;
 }
 
@@ -359,6 +388,7 @@ export function buildArticulatedCharacter(
     auraHex?: string | null;
     castShadow?: boolean;
     onImpact?: (state: CharacterAnimState) => void;
+    onModelState?: (state: CharacterModelLoadState) => void;
   } = {},
 ): ArticulatedCharacterRig {
   const spec = HERO_APPEARANCES[characterId] || HERO_APPEARANCES['ai-vedic-automaton'];
@@ -372,41 +402,62 @@ export function buildArticulatedCharacter(
   };
 
   const faceTex = track(createHeroFaceTexture(spec));
-  const skinMat = track(new THREE.MeshStandardMaterial({color: spec.skinHex, roughness: 0.62}));
-  const headFaceMat = track(new THREE.MeshStandardMaterial({map: faceTex, roughness: 0.58}));
+  const isVedicAutomatonInit = characterId === 'ai-vedic-automaton';
+  const skinMat = track(
+    applyProceduralMaterialClass(
+      new THREE.MeshStandardMaterial({color: spec.skinHex, roughness: 0.62}),
+      isVedicAutomatonInit ? 'metal' : 'skin',
+    ),
+  );
+  const headFaceMat = track(new THREE.MeshStandardMaterial({map: faceTex, roughness: 0.56}));
   const primaryMat = track(
-    new THREE.MeshStandardMaterial({
-      color: spec.armorPrimaryHex,
-      roughness: 0.42,
-      metalness: spec.hasKavachArmor ? 0.68 : 0.3,
-    }),
+    applyProceduralMaterialClass(
+      new THREE.MeshStandardMaterial({
+        color: spec.armorPrimaryHex,
+        roughness: 0.42,
+        metalness: spec.hasKavachArmor ? 0.68 : 0.3,
+      }),
+      spec.hasKavachArmor || isVedicAutomatonInit ? 'metal' : 'fabric',
+    ),
   );
   const dhotiMat = track(
-    new THREE.MeshStandardMaterial({
-      color: spec.dhotiHex,
-      roughness: 0.68,
-      metalness: 0.08,
-    }),
+    applyProceduralMaterialClass(
+      new THREE.MeshStandardMaterial({
+        color: spec.dhotiHex,
+        roughness: 0.68,
+        metalness: 0.08,
+      }),
+      'fabric',
+    ),
   );
   const goldMat = track(
-    new THREE.MeshStandardMaterial({
-      color: spec.armorSecondaryHex,
-      roughness: 0.25,
-      metalness: 0.84,
-    }),
+    applyProceduralMaterialClass(
+      new THREE.MeshStandardMaterial({
+        color: spec.armorSecondaryHex,
+        roughness: 0.25,
+        metalness: 0.84,
+      }),
+      'gold',
+    ),
   );
   const capeMat = track(
-    new THREE.MeshStandardMaterial({
-      color: spec.capeHex,
-      roughness: 0.7,
-      side: THREE.DoubleSide,
-    }),
+    applyProceduralMaterialClass(
+      new THREE.MeshStandardMaterial({
+        color: spec.capeHex,
+        roughness: 0.7,
+        side: THREE.DoubleSide,
+      }),
+      'fabric',
+    ),
   );
   const hairMat = track(
-    new THREE.MeshStandardMaterial({
-      color: spec.hairHex,
-      roughness: 0.72,
-    }),
+    applyProceduralMaterialClass(
+      new THREE.MeshStandardMaterial({
+        color: spec.hairHex,
+        roughness: 0.72,
+      }),
+      'hair',
+    ),
   );
 
   const root = new THREE.Group();
@@ -435,28 +486,114 @@ export function buildArticulatedCharacter(
       }
     : {};
   let glbRightHandSocket: THREE.Object3D | null = null;
+  let glbLeftHandSocket: THREE.Object3D | null = null;
   let superpowerVfx: SuperpowerVfxHandle | null = null;
+  let shriRamVfx: ShriRamSuperpowerVfxHandle | null = null;
+  let shriRamBowController: ShriRamBowControllerHandle | null = null;
+  let defeatVfxTriggered = false;
   let currentGlbAction: THREE.AnimationAction | null = null;
   let glbBaseOffsetY = 0;
   let firstPersonHidden = false;
   let lastShieldRequested = false;
   let impactFiredForState = false;
   const onImpactCb = options.onImpact;
+  const onModelStateCb = options.onModelState;
+  const requiresGlbOnly = isRequiredGlbHero(characterId);
+  const isLowMemMobile =
+    typeof window !== 'undefined' &&
+    ((typeof navigator !== 'undefined' &&
+      'deviceMemory' in navigator &&
+      Number((navigator as {deviceMemory?: number}).deviceMemory) <= 4) ||
+      window.innerWidth < 768);
 
-  const isSuperpowerState = (s: CharacterAnimState): s is 'superpower_1' | 'superpower_2' =>
-    s === 'superpower_1' || s === 'superpower_2';
+  const glbCfg = CHARACTER_GLB_MANIFEST[characterId];
+  let modelLoadState: CharacterModelLoadState =
+    !glbCfg || isGlbCached(characterId) ? {status: 'ready'} : {status: 'loading'};
+  const notifyModelState = (nextState: CharacterModelLoadState) => {
+    modelLoadState = nextState;
+    onModelStateCb?.(nextState);
+  };
+  if (onModelStateCb) {
+    onModelStateCb(modelLoadState);
+  }
 
-  const switchGlbAnimation = (state: CharacterAnimState, fadeSec = 0.16) => {
+  // Eagerly attach character-specific strictly superpower-gated VFX groups on root
+  if (characterId === 'shri-ram') {
+    shriRamVfx = createShriRamSuperpowerVfx(isLowMemMobile);
+    root.add(shriRamVfx.group);
+  } else if (glbCfg?.gadaRigidRepair || characterId === 'bhima') {
+    superpowerVfx = createBhimaSuperpowerVfx(isLowMemMobile);
+    root.add(superpowerVfx.group);
+  }
+
+  const isSuperpowerState = (
+    s: CharacterAnimState,
+  ): s is 'superpower_1' | 'superpower_2' | 'superpower_3' =>
+    s === 'superpower_1' || s === 'superpower_2' || s === 'superpower_3';
+
+  const getClipSpec = (s: CharacterAnimState) => {
+    if (characterId === 'shri-ram' && s in SHRI_RAM_CLIP_SPECS) {
+      return SHRI_RAM_CLIP_SPECS[s as keyof typeof SHRI_RAM_CLIP_SPECS];
+    }
+    if (s in BHIMA_PROCEDURAL_CLIP_SPECS) {
+      return BHIMA_PROCEDURAL_CLIP_SPECS[s as keyof typeof BHIMA_PROCEDURAL_CLIP_SPECS];
+    }
+    return undefined;
+  };
+
+  const switchGlbAnimation = (state: CharacterAnimState, fadeSec = 0.16, seekSec = 0) => {
     const nextAction = glbActions[state] || (state !== 'idle' ? glbActions['idle'] : undefined);
-    if (!nextAction || currentGlbAction === nextAction) return;
+    if (!nextAction) return;
+
+    const isOneShot =
+      state === 'intro' ||
+      state === 'attack_basic' ||
+      state === 'attack_super' ||
+      state === 'superpower_1' ||
+      state === 'superpower_2' ||
+      state === 'superpower_3' ||
+      state === 'jump' ||
+      state === 'landing' ||
+      state === 'hit' ||
+      state === 'defeat';
+
+    if (currentGlbAction === nextAction && !isOneShot && !nextAction.paused) {
+      return;
+    }
+
+    if (state === 'defeat') {
+      nextAction.setLoop(THREE.LoopOnce, 1);
+      nextAction.clampWhenFinished = true;
+    }
+
+    for (const act of Object.values(glbActions)) {
+      if (act !== nextAction && act !== currentGlbAction) {
+        act.stop();
+      }
+    }
+
+    const prevAction = currentGlbAction;
+    if (prevAction === nextAction) {
+      nextAction.stop();
+    } else if (prevAction) {
+      if (prevAction.paused) {
+        prevAction.stop();
+      } else {
+        prevAction.fadeOut(Math.max(0.05, Math.min(0.14, fadeSec)));
+      }
+    }
+
     nextAction.enabled = true;
+    nextAction.paused = false;
     nextAction.reset();
+    if (seekSec > 0) {
+      const clipDur = Math.max(0.05, nextAction.getClip().duration - 0.02);
+      nextAction.time = Math.min(Math.max(0, seekSec), clipDur);
+    }
     nextAction.setEffectiveTimeScale(1);
     nextAction.setEffectiveWeight(1);
-    if (currentGlbAction) {
-      currentGlbAction.crossFadeTo(nextAction, fadeSec, true);
-    } else {
-      nextAction.fadeIn(fadeSec);
+    if (prevAction && prevAction !== nextAction && !prevAction.paused) {
+      nextAction.fadeIn(Math.max(0.05, Math.min(0.14, fadeSec)));
     }
     nextAction.play();
     currentGlbAction = nextAction;
@@ -518,49 +655,51 @@ export function buildArticulatedCharacter(
     }
   };
 
-  const glbCfg = CHARACTER_GLB_MANIFEST[characterId];
-  if (glbCfg) {
-    preloadCharacterGlb(characterId).then((cached) => {
-      if (disposed || !cached || !root.parent || glbRoot) return;
-      const inst = instantiateClonedGlbCharacter(cached, glbCfg, castShadow);
-      glbRoot = inst.root;
-      glbRoot.scale.setScalar(glbCfg.scaleFactor / Math.max(0.1, spec.scaleFactor));
-      glbMixer = inst.mixer;
-      glbActions = inst.actions;
-      glbAnimSources = {...inst.animSources};
-      glbRightHandSocket = inst.sockets.rightHand;
-      glbBaseOffsetY = glbRoot.position.y;
+  let loadEpoch = 0;
+  const attachCachedGlb = (cached: CachedGlbEntry) => {
+    if (disposed || glbRoot || !glbCfg) return;
+    const inst = instantiateClonedGlbCharacter(cached, glbCfg, castShadow);
+    glbRoot = inst.root;
+    glbRoot.scale.setScalar(glbCfg.scaleFactor / Math.max(0.1, spec.scaleFactor));
+    glbMixer = inst.mixer;
+    glbActions = inst.actions;
+    glbAnimSources = {...inst.animSources};
+    glbRightHandSocket = inst.sockets.rightHand;
+    glbBaseOffsetY = glbRoot.position.y;
 
-      attachSocketWeaponIfMissing(
-        inst.sockets.rightHand,
-        glbCfg.weaponSockets?.rightHand,
-        inst.modelRoot,
-        Boolean(glbCfg.suppressFallbackWeapon),
-      );
-      attachSocketWeaponIfMissing(
-        inst.sockets.leftHand,
-        glbCfg.weaponSockets?.leftHand,
-        inst.modelRoot,
-        Boolean(glbCfg.suppressFallbackWeapon),
-      );
-      attachSocketWeaponIfMissing(
-        inst.sockets.back,
-        glbCfg.weaponSockets?.back,
-        inst.modelRoot,
-        Boolean(glbCfg.suppressFallbackWeapon),
-      );
+    attachSocketWeaponIfMissing(
+      inst.sockets.rightHand,
+      glbCfg.weaponSockets?.rightHand,
+      inst.modelRoot,
+      Boolean(glbCfg.suppressFallbackWeapon),
+    );
+    attachSocketWeaponIfMissing(
+      inst.sockets.leftHand,
+      glbCfg.weaponSockets?.leftHand,
+      inst.modelRoot,
+      Boolean(glbCfg.suppressFallbackWeapon),
+    );
+    attachSocketWeaponIfMissing(
+      inst.sockets.back,
+      glbCfg.weaponSockets?.back,
+      inst.modelRoot,
+      Boolean(glbCfg.suppressFallbackWeapon),
+    );
 
-      // Register temporary procedural Mixamo-bone clips on the SAME AnimationMixer
-      // for any animation states missing from the imported GLB (clearly tagged as procedural_temporary).
-      if (glbMixer && glbCfg.gadaRigidRepair) {
-        const importedKeys = new Set(Object.keys(glbActions));
-        const procClips = buildProceduralMixamoClips(inst.modelRoot, importedKeys);
-        for (const clip of procClips) {
-          const stateKey = clip.userData?.state as keyof typeof BHIMA_PROCEDURAL_CLIP_SPECS | undefined;
+    if (characterId === 'shri-ram') {
+      if (glbMixer) {
+        const ramOverrides = buildShriRamMixamoOverrideClips(inst.modelRoot);
+        for (const clip of ramOverrides) {
+          const stateKey = clip.userData?.state as keyof typeof SHRI_RAM_CLIP_SPECS | undefined;
           if (!stateKey) continue;
-          const procSpec = BHIMA_PROCEDURAL_CLIP_SPECS[stateKey];
+          const prevAction = glbActions[stateKey];
+          if (prevAction) {
+            prevAction.stop();
+            glbMixer.uncacheAction(prevAction.getClip(), inst.modelRoot);
+          }
+          const ramSpec = SHRI_RAM_CLIP_SPECS[stateKey];
           const action = glbMixer.clipAction(clip);
-          if (procSpec.loop) {
+          if (ramSpec.loop) {
             action.setLoop(THREE.LoopRepeat, Infinity);
             action.clampWhenFinished = false;
           } else {
@@ -570,36 +709,103 @@ export function buildArticulatedCharacter(
           glbActions[stateKey] = action;
           glbAnimSources[stateKey] = 'procedural_temporary';
         }
+      }
+      shriRamBowController = attachShriRamBowAndArrowController(inst.modelRoot);
+      glbLeftHandSocket = shriRamBowController.leftHandBone ?? inst.sockets.leftHand;
+      if (shriRamBowController.rightHandBone) {
+        glbRightHandSocket = shriRamBowController.rightHandBone;
+      }
+    }
 
-        // Attach strictly superpower-gated dark-golden flame VFX (hidden in all normal states)
-        const isLowMem =
-          typeof window !== 'undefined' &&
-          ((typeof navigator !== 'undefined' &&
-            'deviceMemory' in navigator &&
-            Number((navigator as {deviceMemory?: number}).deviceMemory) <= 4) ||
-            window.innerWidth < 768);
-        superpowerVfx = createBhimaSuperpowerVfx(isLowMem);
-        root.add(superpowerVfx.group);
+    if (glbMixer && glbCfg.gadaRigidRepair) {
+      const importedKeys = new Set(Object.keys(glbActions));
+      const procClips = buildProceduralMixamoClips(inst.modelRoot, importedKeys);
+      for (const clip of procClips) {
+        const stateKey = clip.userData?.state as keyof typeof BHIMA_PROCEDURAL_CLIP_SPECS | undefined;
+        if (!stateKey) continue;
+        const procSpec = BHIMA_PROCEDURAL_CLIP_SPECS[stateKey];
+        const action = glbMixer.clipAction(clip);
+        if (procSpec.loop) {
+          action.setLoop(THREE.LoopRepeat, Infinity);
+          action.clampWhenFinished = false;
+        } else {
+          action.setLoop(THREE.LoopOnce, 1);
+          action.clampWhenFinished = true;
+        }
+        glbActions[stateKey] = action;
+        glbAnimSources[stateKey] = 'procedural_temporary';
       }
+    }
 
-      bodyJumpGroup.visible = false;
-      glbRoot.visible = !firstPersonHidden;
-      root.add(glbRoot);
-      if (inst.headAnchor) {
-        headAnchor.position.copy(inst.headAnchor.position);
-        glbRoot.add(headAnchor);
+    bodyJumpGroup.visible = false;
+    glbRoot.visible = !firstPersonHidden;
+    root.add(glbRoot);
+    if (inst.headAnchor) {
+      headAnchor.position.copy(inst.headAnchor.position);
+      glbRoot.add(headAnchor);
+    }
+
+    const seekOffset = stateElapsed > 0.02 ? stateElapsed : 0;
+    switchGlbAnimation(animState, 0.1, seekOffset);
+    if (isSuperpowerState(animState)) {
+      const pSpec = getClipSpec(animState);
+      if (superpowerVfx && (animState === 'superpower_1' || animState === 'superpower_2')) {
+        const dur = pSpec?.duration ?? 1.1;
+        superpowerVfx.trigger(animState, dur, pSpec?.impactAtSec ?? dur * 0.54);
       }
-      switchGlbAnimation(animState, 0.1);
-      if (isSuperpowerState(animState) && superpowerVfx) {
-        const pSpec = BHIMA_PROCEDURAL_CLIP_SPECS[animState];
-        superpowerVfx.trigger(animState, pSpec.duration, pSpec.impactAtSec ?? pSpec.duration * 0.54);
+      if (shriRamVfx && !firstPersonHidden) {
+        const dur = pSpec?.duration ?? 1.12;
+        shriRamVfx.trigger(animState as ShriRamSuperpowerMode, dur, pSpec?.impactAtSec ?? dur * 0.56);
       }
-    }).catch((err) => {
-      console.error(`[CharacterRig3D] Failed to attach GLB for hero "${characterId}":`, err);
-    });
+    }
+    notifyModelState({status: 'ready'});
+  };
+
+  const startGlbLoad = (forceRetry: boolean) => {
+    if (!glbCfg || disposed || glbRoot) return;
+    const epoch = ++loadEpoch;
+    if (forceRetry || modelLoadState.status !== 'loading') {
+      notifyModelState({status: 'loading'});
+    }
+    const loaderPromise = forceRetry
+      ? retryCharacterGlb(characterId)
+      : preloadCharacterGlb(characterId);
+    loaderPromise
+      .then((cached) => {
+        if (disposed || epoch !== loadEpoch || glbRoot) return;
+        if (!cached) {
+          const failure = getGlbFailure(characterId);
+          notifyModelState({
+            status: 'error',
+            stage: failure?.stage ?? 'load',
+            detail:
+              failure?.detail ??
+              `Unable to load 3D character model for "${characterId}".`,
+          });
+          return;
+        }
+        attachCachedGlb(cached);
+      })
+      .catch((err) => {
+        if (disposed || epoch !== loadEpoch) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[CharacterRig3D] Failed to attach GLB for hero "${characterId}":`, err);
+        notifyModelState({status: 'error', stage: 'attach', detail: msg});
+      });
+  };
+
+  if (glbCfg) {
+    startGlbLoad(false);
   }
 
-  // Ground contact shadow + Stage / Shop aura ring
+  // Ground contact shadow + Stage / Shop aura ring + Character-specific Defeat VFX
+  const defeatVfx: CharacterDefeatVfxHandle = createCharacterDefeatVfx(
+    characterId,
+    spec.armorSecondaryHex,
+    isLowMemMobile,
+  );
+  root.add(defeatVfx.group);
+
   const shadowGeo = track(new THREE.CircleGeometry(0.72, 24));
   const shadowMat = track(
     new THREE.MeshBasicMaterial({color: '#1F1308', transparent: true, opacity: 0.36}),
@@ -649,8 +855,9 @@ export function buildArticulatedCharacter(
   shieldDome.visible = false;
   root.add(shieldDome);
 
-  // Hierarchical Skeleton Pivot Groups
+  // Hierarchical Skeleton Pivot Groups (hidden from frame 0 for required GLB heroes so primitive silhouettes never render)
   const bodyJumpGroup = new THREE.Group();
+  bodyJumpGroup.visible = !requiresGlbOnly;
   root.add(bodyJumpGroup);
 
   const pelvis = new THREE.Group();
@@ -731,6 +938,31 @@ export function buildArticulatedCharacter(
   );
   harness.position.y = 0.34;
   torso.add(harness);
+
+  // Subtle glowing Vedic chest core & shoulder conduit trim exclusively on Vedic Automaton
+  if (isVedicAutomaton) {
+    const coreGlowMat = track(
+      new THREE.MeshStandardMaterial({
+        color: '#E0F2FE',
+        emissive: '#38BDF8',
+        emissiveIntensity: 2.1,
+        roughness: 0.18,
+        metalness: 0.4,
+      }),
+    );
+    const chestCore = new THREE.Mesh(track(new THREE.OctahedronGeometry(0.082, 0)), coreGlowMat);
+    chestCore.position.set(0, 0.36, 0.18);
+    chestCore.scale.set(1.0, 1.15, 0.52);
+    const coreRing = new THREE.Mesh(track(new THREE.TorusGeometry(0.115, 0.016, 8, 18)), goldMat);
+    coreRing.position.set(0, 0.36, 0.165);
+    const conduitL = new THREE.Mesh(track(new THREE.BoxGeometry(0.14, 0.024, 0.03)), coreGlowMat);
+    conduitL.position.set(-0.18, 0.44, 0.16);
+    conduitL.rotation.z = 0.35;
+    const conduitR = new THREE.Mesh(track(new THREE.BoxGeometry(0.14, 0.024, 0.03)), coreGlowMat);
+    conduitR.position.set(0.18, 0.44, 0.16);
+    conduitR.rotation.z = -0.35;
+    torso.add(chestCore, coreRing, conduitL, conduitR);
+  }
 
   // Shoulder Pauldrons
   const pauldronGeo = track(new THREE.SphereGeometry(0.145, 10, 8));
@@ -1004,7 +1236,7 @@ export function buildArticulatedCharacter(
 
   // Animation & Jump State Machine
   let animState: CharacterAnimState = 'idle';
-  let desiredLocomotion: 'idle' | 'walk' | 'run' | 'defend' = 'idle';
+  let desiredLocomotion: 'idle' | 'walk' | 'run' | 'defend' | 'victory' = 'idle';
   let stateLockUntilSec = 0;
   let stateElapsed = 0;
   let jumpElapsed = -1;
@@ -1018,6 +1250,8 @@ export function buildArticulatedCharacter(
   const setAnimState = (next: CharacterAnimState, durationSec = 0) => {
     if (isLocomotionState(next)) {
       desiredLocomotion = next;
+    } else if (next === 'victory') {
+      desiredLocomotion = 'victory';
     }
     if (animState === 'defeat' && next !== 'idle' && next !== 'intro') return;
 
@@ -1025,11 +1259,10 @@ export function buildArticulatedCharacter(
     const isHighPriorityActive =
       animState === 'attack_super' || isSuperpowerState(animState);
     const isNextHighPriority =
-      next === 'attack_super' ||
-      isSuperpowerState(next) ||
-      next === 'victory' ||
       next === 'defeat' ||
-      next === 'intro';
+      next === 'intro' ||
+      isSuperpowerState(next) ||
+      (next === 'attack_super' && !isSuperpowerState(animState));
 
     if (isHighPriorityActive && lockActive && !isNextHighPriority) {
       return;
@@ -1041,11 +1274,26 @@ export function buildArticulatedCharacter(
       return;
     }
 
-    // Determine natural one-shot duration from procedural spec if caller didn't override
-    const procSpec =
-      next in BHIMA_PROCEDURAL_CLIP_SPECS
-        ? BHIMA_PROCEDURAL_CLIP_SPECS[next as keyof typeof BHIMA_PROCEDURAL_CLIP_SPECS]
-        : undefined;
+    if (next === 'defeat') {
+      lastShieldRequested = false;
+      shieldDome.visible = false;
+      if (auraRing) auraRing.visible = false;
+      if (stageHalo) stageHalo.visible = false;
+      if (!defeatVfxTriggered && !firstPersonHidden) {
+        defeatVfxTriggered = true;
+        defeatVfx.trigger(SHARED_DEFEAT_DURATION_SEC, SHARED_DEFEAT_DURATION_SEC * 0.62);
+      }
+    } else if (next === 'idle' || next === 'intro') {
+      if (defeatVfxTriggered) {
+        defeatVfxTriggered = false;
+        defeatVfx.stop();
+      }
+      if (auraRing) auraRing.visible = !firstPersonHidden;
+      if (stageHalo) stageHalo.visible = !firstPersonHidden;
+    }
+
+    // Determine natural one-shot duration from character clip spec if caller didn't override
+    const procSpec = getClipSpec(next);
     const effectiveDur =
       durationSec > 0
         ? durationSec
@@ -1061,20 +1309,36 @@ export function buildArticulatedCharacter(
       jumpElapsed = 0;
     }
 
-    // Strict VFX gating: dark-golden superpower flames ONLY during superpower_1 / superpower_2
+    // Strict VFX gating: superpower effects ONLY during superpower_1 / superpower_2 / superpower_3
     if (superpowerVfx) {
-      if (isSuperpowerState(next)) {
-        const spSpec = BHIMA_PROCEDURAL_CLIP_SPECS[next];
-        const spDur = effectiveDur > 0 ? effectiveDur : spSpec.duration;
-        const impactRatio = (spSpec.impactAtSec ?? spSpec.duration * 0.54) / spSpec.duration;
+      if (next === 'superpower_1' || next === 'superpower_2') {
+        const spSpec = getClipSpec(next);
+        const baseDur = spSpec?.duration ?? 1.1;
+        const spDur = effectiveDur > 0 ? effectiveDur : baseDur;
+        const impactRatio = (spSpec?.impactAtSec ?? baseDur * 0.54) / baseDur;
         superpowerVfx.trigger(next, spDur, spDur * impactRatio);
       } else {
         superpowerVfx.stop();
       }
     }
+    if (shriRamVfx) {
+      if (isSuperpowerState(next) && !firstPersonHidden) {
+        const spSpec = getClipSpec(next);
+        const baseDur = spSpec?.duration ?? 1.15;
+        const spDur = effectiveDur > 0 ? effectiveDur : baseDur;
+        const impactRatio = (spSpec?.impactAtSec ?? baseDur * 0.56) / baseDur;
+        shriRamVfx.trigger(next, spDur, spDur * impactRatio);
+      } else {
+        shriRamVfx.stop();
+      }
+    }
 
     const fadeSec =
-      next === 'attack_super' || isSuperpowerState(next) ? 0.12 : next === 'hit' ? 0.08 : 0.16;
+      next === 'attack_super' || isSuperpowerState(next)
+        ? 0.12
+        : next === 'hit' || next === 'landing'
+          ? 0.08
+          : 0.16;
     switchGlbAnimation(next, fadeSec);
   };
 
@@ -1091,14 +1355,21 @@ export function buildArticulatedCharacter(
     return true;
   };
 
-  const update = (elapsedSec: number, dt: number) => {
+  const update = (
+    elapsedSec: number,
+    dt: number,
+    targetWorldPos?: THREE.Vector3 | null,
+  ) => {
     const safeDt = Math.min(dt, 0.05);
     if (glbMixer) {
       glbMixer.update(safeDt);
     }
+    if (shriRamBowController) {
+      shriRamBowController.update();
+    }
     stateElapsed += safeDt;
 
-    // Synchronized animation impact event callback (once per swing/superpower)
+    // Synchronized animation impact event callback (once per swing/shot/superpower)
     if (
       !impactFiredForState &&
       onImpactCb &&
@@ -1106,9 +1377,9 @@ export function buildArticulatedCharacter(
         animState === 'attack_super' ||
         isSuperpowerState(animState))
     ) {
-      const spSpec = BHIMA_PROCEDURAL_CLIP_SPECS[animState];
-      const baseDur = spSpec.duration;
-      const ratio = (spSpec.impactAtSec ?? baseDur * 0.5) / baseDur;
+      const spSpec = getClipSpec(animState);
+      const baseDur = spSpec?.duration ?? 0.8;
+      const ratio = (spSpec?.impactAtSec ?? baseDur * 0.5) / baseDur;
       const impactAt = (stateLockUntilSec > 0 ? stateLockUntilSec : baseDur) * ratio;
       if (stateElapsed >= impactAt) {
         impactFiredForState = true;
@@ -1123,19 +1394,32 @@ export function buildArticulatedCharacter(
       animState !== 'victory'
     ) {
       const prevState = animState;
-      animState = desiredLocomotion;
-      stateLockUntilSec = 0;
-      stateElapsed = 0;
-      impactFiredForState = false;
-      if (isSuperpowerState(prevState) && superpowerVfx) {
-        superpowerVfx.stop();
+      if (prevState === 'jump' && glbActions['landing']) {
+        animState = 'landing';
+        stateLockUntilSec = desiredLocomotion === 'idle' ? 0.42 : 0.24;
+        stateElapsed = 0;
+        impactFiredForState = false;
+        switchGlbAnimation('landing', 0.08);
+      } else {
+        animState = desiredLocomotion;
+        stateLockUntilSec = desiredLocomotion === 'victory' ? 120 : 0;
+        stateElapsed = 0;
+        impactFiredForState = false;
+        if (isSuperpowerState(prevState)) {
+          superpowerVfx?.stop();
+          shriRamVfx?.stop();
+        }
+        switchGlbAnimation(desiredLocomotion, 0.18);
       }
-      switchGlbAnimation(desiredLocomotion, 0.18);
     }
 
     if (superpowerVfx) {
-      superpowerVfx.update(safeDt, glbRightHandSocket);
+      superpowerVfx.update(safeDt, glbRightHandSocket, targetWorldPos);
     }
+    if (shriRamVfx) {
+      shriRamVfx.update(safeDt, glbLeftHandSocket, glbRightHandSocket, targetWorldPos);
+    }
+    defeatVfx.update(safeDt);
 
     // Jump vertical arc (skipped for GLB rigs that provide a full jump clip with hips arc)
     let jumpY = 0;
@@ -1156,19 +1440,21 @@ export function buildArticulatedCharacter(
     const shadowScale = Math.max(0.45, 1 - jumpY * 0.35);
     contactShadow.scale.setScalar(shadowScale);
 
-    if (spinningChakra) {
-      const spinMult =
-        animState === 'attack_super' || isSuperpowerState(animState) ? 19.0 : 7.5;
-      spinningChakra.rotation.z = elapsedSec * spinMult;
-    }
-    if (auraRing) {
-      auraRing.rotation.z = elapsedSec * 0.9;
-    }
-    if (stageHalo) {
-      stageHalo.rotation.z = -elapsedSec * 0.65;
-    }
-    if (tailGroup) {
-      tailGroup.rotation.y = Math.sin(elapsedSec * 3.2) * 0.24;
+    if (animState !== 'defeat') {
+      if (spinningChakra) {
+        const spinMult =
+          animState === 'attack_super' || isSuperpowerState(animState) ? 19.0 : 7.5;
+        spinningChakra.rotation.z = elapsedSec * spinMult;
+      }
+      if (auraRing) {
+        auraRing.rotation.z = elapsedSec * 0.9;
+      }
+      if (stageHalo) {
+        stageHalo.rotation.z = -elapsedSec * 0.65;
+      }
+      if (tailGroup) {
+        tailGroup.rotation.y = Math.sin(elapsedSec * 3.2) * 0.24;
+      }
     }
 
     // Exact lowest foot-corner Y relative to pelvis origin for procedural grounding
@@ -1383,28 +1669,48 @@ export function buildArticulatedCharacter(
           -Math.min(computeMinFootOffsetY(0, hLx, kLx), computeMinFootOffsetY(0, hRx, kRx)) +
           bounce * 0.06;
       } else if (animState === 'defeat') {
-        // Controlled grounded power-down kneel & tilt backward without piercing the floor
-        const settle = Math.min(1, stateElapsed / 0.55);
-        rootRotX = -Math.PI * 0.38 * settle;
-        torsoX = 0.24 * settle;
-        headX = 0.22 * settle;
-        sLx = 0.35 * settle;
-        sLz = 0.42 * settle;
-        eLx = -0.25;
-        sRx = 0.4 * settle;
-        sRz = -0.46 * settle;
-        eRx = -0.22;
-        hLx = -0.45 * settle;
-        kLx = 0.92 * settle;
-        hRx = -0.45 * settle;
-        kRx = 0.92 * settle;
-        pY = Math.max(
-          0.42,
-          -Math.min(
-            computeMinFootOffsetY(rootRotX, hLx, kLx),
-            computeMinFootOffsetY(rootRotX, hRx, kRx),
-          ),
-        );
+        // Shared 3-beat defeat: hit-stagger -> backward fall -> lying flat on back motionless
+        const d = Math.min(1, stateElapsed / SHARED_DEFEAT_DURATION_SEC);
+        if (d < 0.24) {
+          const s = d / 0.24;
+          rootRotX = -0.26 * s;
+          torsoX = -0.16 * s;
+          headX = -0.14 * s;
+          sLx = -0.35 * s;
+          sLz = 0.42 * s;
+          sRx = -0.38 * s;
+          sRz = -0.44 * s;
+          eLx = -0.4;
+          eRx = -0.4;
+          hLx = -0.22 * s;
+          kLx = 0.42 * s;
+          hRx = -0.16 * s;
+          kRx = 0.32 * s;
+          pY = Math.max(
+            0.22,
+            -Math.min(
+              computeMinFootOffsetY(rootRotX, hLx, kLx),
+              computeMinFootOffsetY(rootRotX, hRx, kRx),
+            ),
+          );
+        } else {
+          const f = (d - 0.24) / 0.76;
+          const ease = 1 - Math.pow(1 - f, 2.2);
+          rootRotX = THREE.MathUtils.lerp(-0.26, -Math.PI * 0.485, ease);
+          torsoX = THREE.MathUtils.lerp(-0.16, 0.04, ease);
+          headX = THREE.MathUtils.lerp(-0.14, 0.14, ease);
+          sLx = THREE.MathUtils.lerp(-0.35, 0.08, ease);
+          sLz = THREE.MathUtils.lerp(0.42, 0.62, ease);
+          sRx = THREE.MathUtils.lerp(-0.38, 0.08, ease);
+          sRz = THREE.MathUtils.lerp(-0.44, -0.62, ease);
+          eLx = -0.18;
+          eRx = -0.18;
+          hLx = THREE.MathUtils.lerp(-0.22, -0.06, ease);
+          kLx = THREE.MathUtils.lerp(0.42, 0.08, ease);
+          hRx = THREE.MathUtils.lerp(-0.16, -0.04, ease);
+          kRx = THREE.MathUtils.lerp(0.32, 0.06, ease);
+          pY = THREE.MathUtils.lerp(0.86, 0.22, ease);
+        }
       }
     } else if (animState === 'idle') {
       pY = 0.96 + Math.sin(elapsedSec * 3.1) * 0.03;
@@ -1544,8 +1850,35 @@ export function buildArticulatedCharacter(
       sRz = -0.35;
       sLz = 0.35;
     } else if (animState === 'defeat') {
-      rootRotX = -Math.PI * 0.42;
-      pY = 0.45;
+      const d = Math.min(1, stateElapsed / SHARED_DEFEAT_DURATION_SEC);
+      if (d < 0.24) {
+        const s = d / 0.24;
+        rootRotX = -0.26 * s;
+        torsoX = -0.16 * s;
+        sLx = -0.35 * s;
+        sLz = 0.42 * s;
+        sRx = -0.38 * s;
+        sRz = -0.44 * s;
+        hLx = -0.22 * s;
+        kLx = 0.42 * s;
+        hRx = -0.16 * s;
+        kRx = 0.32 * s;
+        pY = 0.92;
+      } else {
+        const f = (d - 0.24) / 0.76;
+        const ease = 1 - Math.pow(1 - f, 2.2);
+        rootRotX = THREE.MathUtils.lerp(-0.26, -Math.PI * 0.485, ease);
+        torsoX = THREE.MathUtils.lerp(-0.16, 0.04, ease);
+        sLx = THREE.MathUtils.lerp(-0.35, 0.08, ease);
+        sLz = THREE.MathUtils.lerp(0.42, 0.62, ease);
+        sRx = THREE.MathUtils.lerp(-0.38, 0.08, ease);
+        sRz = THREE.MathUtils.lerp(-0.44, -0.62, ease);
+        hLx = THREE.MathUtils.lerp(-0.22, -0.06, ease);
+        kLx = THREE.MathUtils.lerp(0.42, 0.08, ease);
+        hRx = THREE.MathUtils.lerp(-0.16, -0.04, ease);
+        kRx = THREE.MathUtils.lerp(0.32, 0.06, ease);
+        pY = THREE.MathUtils.lerp(0.92, 0.22, ease);
+      }
     }
 
     const dampK = animState === 'attack_super' || (isVedicAutomaton && isSuperpowerState(animState)) ? 18 : 14;
@@ -1583,11 +1916,23 @@ export function buildArticulatedCharacter(
       if (pelvis.position.y + actualMinFootY < 0) {
         pelvis.position.y = -actualMinFootY;
       }
+    } else if (!glbRoot && animState === 'defeat') {
+      const actualMinFootY = Math.min(
+        computeMinFootOffsetY(pelvis.rotation.x, hipL.rotation.x, kneeL.rotation.x),
+        computeMinFootOffsetY(pelvis.rotation.x, hipR.rotation.x, kneeR.rotation.x),
+      );
+      if (pelvis.position.y + actualMinFootY < 0) {
+        pelvis.position.y = Math.max(0.22, -actualMinFootY);
+      }
     }
   };
 
   const dispose = () => {
     disposed = true;
+    if (defeatVfx.group.parent) {
+      defeatVfx.group.parent.remove(defeatVfx.group);
+    }
+    defeatVfx.dispose();
     if (superpowerVfx) {
       if (superpowerVfx.group.parent) {
         superpowerVfx.group.parent.remove(superpowerVfx.group);
@@ -1595,11 +1940,23 @@ export function buildArticulatedCharacter(
       superpowerVfx.dispose();
       superpowerVfx = null;
     }
+    if (shriRamVfx) {
+      if (shriRamVfx.group.parent) {
+        shriRamVfx.group.parent.remove(shriRamVfx.group);
+      }
+      shriRamVfx.dispose();
+      shriRamVfx = null;
+    }
+    if (shriRamBowController) {
+      shriRamBowController.dispose();
+      shriRamBowController = null;
+    }
     if (glbRoot || glbMixer) {
       disposeClonedGlbInstance(glbMixer, glbRoot);
       glbMixer = null;
       glbRoot = null;
       glbRightHandSocket = null;
+      glbLeftHandSocket = null;
       currentGlbAction = null;
       glbActions = {};
       glbAnimSources = {};
@@ -1614,10 +1971,13 @@ export function buildArticulatedCharacter(
   };
 
   const applyFirstPersonVisibility = () => {
-    bodyJumpGroup.visible = !firstPersonHidden && !glbRoot;
-    if (stageHalo) stageHalo.visible = !firstPersonHidden;
+    bodyJumpGroup.visible = !firstPersonHidden && !glbRoot && !requiresGlbOnly;
+    if (stageHalo) stageHalo.visible = !firstPersonHidden && animState !== 'defeat';
+    if (auraRing) auraRing.visible = !firstPersonHidden && animState !== 'defeat';
     if (glbRoot) glbRoot.visible = !firstPersonHidden;
     if (superpowerVfx && firstPersonHidden) superpowerVfx.stop();
+    if (shriRamVfx && firstPersonHidden) shriRamVfx.stop();
+    if (firstPersonHidden) defeatVfx.stop();
     shieldDome.visible = lastShieldRequested && !firstPersonHidden;
   };
 
@@ -1627,6 +1987,11 @@ export function buildArticulatedCharacter(
     setAnimState,
     getAnimState: () => animState,
     getAnimationSources: () => ({...glbAnimSources}),
+    getModelLoadState: () => modelLoadState,
+    retryModelLoad: () => {
+      if (!glbCfg || glbRoot || disposed) return;
+      startGlbLoad(true);
+    },
     triggerJump,
     isJumping: () => jumpElapsed >= 0,
     setShieldActive: (active: boolean) => {
@@ -1638,6 +2003,17 @@ export function buildArticulatedCharacter(
       applyFirstPersonVisibility();
     },
     getEyeHeight: () => 1.88 * spec.scaleFactor + bodyJumpGroup.position.y,
+    getWeaponTipWorldPos: (out: THREE.Vector3) => {
+      if (glbRightHandSocket) {
+        glbRightHandSocket.getWorldPosition(out);
+        return true;
+      }
+      if (handR) {
+        handR.getWorldPosition(out);
+        return true;
+      }
+      return false;
+    },
     update,
     dispose,
   };
@@ -1662,6 +2038,10 @@ interface ActiveVfxPulse {
   auraMesh: THREE.Mesh;
   boltMesh: THREE.Mesh;
   streakMesh: THREE.Mesh;
+  arrowMesh: THREE.Group;
+  arrowShaftMat: THREE.MeshBasicMaterial;
+  arrowTipMat: THREE.MeshBasicMaterial;
+  arrowFletchMat: THREE.MeshBasicMaterial;
 }
 
 export interface ArenaVfxPoolHandle {
@@ -1677,9 +2057,9 @@ export interface ArenaVfxPoolHandle {
 }
 
 const VFX_KIND_COLORS: Record<ArenaAbilitySlot['vfxKind'], string> = {
-  slash: '#F59E0B',
-  arrow: '#38BDF8',
-  flame: '#F97316',
+  slash: '#D97706',
+  arrow: '#A855F7',
+  flame: '#F59E0B',
   water: '#0EA5E9',
   chakra: '#FACC15',
   gale: '#10B981',
@@ -1688,12 +2068,12 @@ const VFX_KIND_COLORS: Record<ArenaAbilitySlot['vfxKind'], string> = {
 };
 
 const HERO_VFX_COLOR_OVERRIDE: Record<string, string> = {
-  'shri-ram': '#FB923C',
+  'shri-ram': '#A855F7',
   'shri-krishna': '#38BDF8',
   hanuman: '#F97316',
   lakshmana: '#10B981',
   arjuna: '#60A5FA',
-  bhima: '#FACC15',
+  bhima: '#D97706',
   karna: '#F59E0B',
   bhishma: '#E0F2FE',
   ghatotkacha: '#A855F7',
@@ -1706,6 +2086,13 @@ export function createArenaVfxPool(scene: THREE.Scene, maxSlots = 6): ArenaVfxPo
   const boltGeo = new THREE.SphereGeometry(0.24, 10, 8);
   const streakGeo = new THREE.CylinderGeometry(0.08, 0.14, 1.35, 8);
   streakGeo.rotateX(Math.PI / 2);
+
+  // Real 3D flying arrow projectile geometry (shared across pool slots)
+  const arrowShaftGeo = new THREE.CylinderGeometry(0.022, 0.026, 0.96, 6);
+  arrowShaftGeo.rotateX(Math.PI / 2);
+  const arrowTipGeo = new THREE.ConeGeometry(0.068, 0.22, 6);
+  arrowTipGeo.rotateX(Math.PI / 2);
+  const arrowFletchGeo = new THREE.BoxGeometry(0.12, 0.014, 0.18);
 
   const pool: ActiveVfxPulse[] = [];
 
@@ -1732,6 +2119,22 @@ export function createArenaVfxPool(scene: THREE.Scene, maxSlots = 6): ArenaVfxPo
       opacity: 0.88,
     });
 
+    const arrowShaftMat = new THREE.MeshBasicMaterial({
+      color: '#A855F7',
+      transparent: true,
+      opacity: 0.95,
+    });
+    const arrowTipMat = new THREE.MeshBasicMaterial({
+      color: '#F3E8FF',
+      transparent: true,
+      opacity: 0.98,
+    });
+    const arrowFletchMat = new THREE.MeshBasicMaterial({
+      color: '#7E22CE',
+      transparent: true,
+      opacity: 0.9,
+    });
+
     const ringMesh = new THREE.Mesh(ringGeo, ringMat);
     ringMesh.rotation.x = Math.PI / 2;
     ringMesh.visible = false;
@@ -1746,7 +2149,19 @@ export function createArenaVfxPool(scene: THREE.Scene, maxSlots = 6): ArenaVfxPo
     const streakMesh = new THREE.Mesh(streakGeo, streakMat);
     streakMesh.visible = false;
 
-    scene.add(ringMesh, auraMesh, boltMesh, streakMesh);
+    const arrowMesh = new THREE.Group();
+    const shaft = new THREE.Mesh(arrowShaftGeo, arrowShaftMat);
+    const tip = new THREE.Mesh(arrowTipGeo, arrowTipMat);
+    tip.position.z = 0.56;
+    const fletchA = new THREE.Mesh(arrowFletchGeo, arrowFletchMat);
+    fletchA.position.z = -0.44;
+    const fletchB = new THREE.Mesh(arrowFletchGeo, arrowFletchMat);
+    fletchB.position.z = -0.44;
+    fletchB.rotation.z = Math.PI / 2;
+    arrowMesh.add(shaft, tip, fletchA, fletchB);
+    arrowMesh.visible = false;
+
+    scene.add(ringMesh, auraMesh, boltMesh, streakMesh, arrowMesh);
     pool.push({
       active: false,
       elapsed: 0,
@@ -1760,11 +2175,17 @@ export function createArenaVfxPool(scene: THREE.Scene, maxSlots = 6): ArenaVfxPo
       auraMesh,
       boltMesh,
       streakMesh,
+      arrowMesh,
+      arrowShaftMat,
+      arrowTipMat,
+      arrowFletchMat,
     });
   }
 
   let cursor = 0;
   const vfxDirScratch = new THREE.Vector3();
+  const prevArrowPosScratch = new THREE.Vector3();
+  const zForwardScratch = new THREE.Vector3(0, 0, 1);
 
   const spawnEffect = (
     origin: THREE.Vector3,
@@ -1777,10 +2198,11 @@ export function createArenaVfxPool(scene: THREE.Scene, maxSlots = 6): ArenaVfxPo
     cursor += 1;
 
     const isSuper = Boolean(options.isSuper);
-    const resolvedHex =
-      (isSuper && options.heroId && HERO_VFX_COLOR_OVERRIDE[options.heroId]) ||
-      VFX_KIND_COLORS[kind] ||
-      accentHex;
+    const heroLockedHex =
+      options.heroId === 'shri-ram' || options.heroId === 'bhima'
+        ? HERO_VFX_COLOR_OVERRIDE[options.heroId]
+        : isSuper && options.heroId && HERO_VFX_COLOR_OVERRIDE[options.heroId];
+    const resolvedHex = heroLockedHex || VFX_KIND_COLORS[kind] || accentHex;
 
     slot.active = true;
     slot.elapsed = 0;
@@ -1794,10 +2216,17 @@ export function createArenaVfxPool(scene: THREE.Scene, maxSlots = 6): ArenaVfxPo
     (slot.ringMesh.material as THREE.MeshBasicMaterial).color.copy(slot.color);
     (slot.auraMesh.material as THREE.MeshBasicMaterial).color.copy(slot.color);
     (slot.boltMesh.material as THREE.MeshBasicMaterial).color.copy(slot.color);
-    (slot.streakMesh.material as THREE.MeshBasicMaterial).color.set(isSuper ? '#FEF9C3' : resolvedHex);
+    (slot.streakMesh.material as THREE.MeshBasicMaterial).color.set(
+      options.heroId === 'shri-ram' ? '#E9D5FF' : isSuper ? '#FEF9C3' : resolvedHex,
+    );
+    slot.arrowShaftMat.color.copy(slot.color);
+    slot.arrowTipMat.color.set(options.heroId === 'shri-ram' ? '#F3E8FF' : '#FEF9C3');
+    slot.arrowFletchMat.color.copy(slot.color);
 
+    const isArrowProjectile = kind === 'arrow';
     slot.ringMesh.visible = true;
-    slot.boltMesh.visible = true;
+    slot.boltMesh.visible = !isArrowProjectile;
+    slot.arrowMesh.visible = isArrowProjectile;
     slot.auraMesh.visible = isSuper;
     slot.streakMesh.visible = isSuper || kind === 'arrow' || kind === 'lightning';
 
@@ -1817,20 +2246,43 @@ export function createArenaVfxPool(scene: THREE.Scene, maxSlots = 6): ArenaVfxPo
       const t = Math.min(1, slot.elapsed / slot.duration);
       const flightT = Math.min(1, t * (slot.isSuper ? 1.35 : 1.25));
 
+      prevArrowPosScratch.copy(slot.boltMesh.position);
       slot.boltMesh.position.lerpVectors(slot.origin, slot.target, flightT);
-      slot.boltMesh.position.y += 1.08 + Math.sin(flightT * Math.PI) * (slot.isSuper ? 0.85 : 0.45);
-      const boltScale = (slot.isSuper ? 1.45 : 1.0) + Math.sin(t * Math.PI) * (slot.isSuper ? 1.05 : 0.7);
-      slot.boltMesh.scale.setScalar(boltScale);
-      (slot.boltMesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 1 - t * 0.95);
+      const startHeight = slot.kind === 'arrow' ? 1.38 : 1.08;
+      const arcHeight = slot.kind === 'arrow' ? 0.16 : slot.isSuper ? 0.85 : 0.45;
+      slot.boltMesh.position.y += startHeight * (1 - flightT * 0.12) + Math.sin(flightT * Math.PI) * arcHeight;
+
+      if (slot.kind === 'arrow' && slot.arrowMesh.visible) {
+        slot.arrowMesh.position.copy(slot.boltMesh.position);
+        vfxDirScratch.subVectors(slot.target, slot.origin);
+        vfxDirScratch.y = (0.16 - flightT * 0.32) * arcHeight;
+        if (vfxDirScratch.lengthSq() > 1e-4) {
+          vfxDirScratch.normalize();
+          slot.arrowMesh.quaternion.setFromUnitVectors(zForwardScratch, vfxDirScratch);
+        }
+        const arrowScale = slot.isSuper ? 1.35 : 1.05;
+        slot.arrowMesh.scale.setScalar(arrowScale);
+        const op = Math.max(0, 1 - t * 0.85);
+        slot.arrowShaftMat.opacity = op;
+        slot.arrowTipMat.opacity = op;
+        slot.arrowFletchMat.opacity = op * 0.9;
+      } else {
+        const boltScale = (slot.isSuper ? 1.45 : 1.0) + Math.sin(t * Math.PI) * (slot.isSuper ? 1.05 : 0.7);
+        slot.boltMesh.scale.setScalar(boltScale);
+        (slot.boltMesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 1 - t * 0.95);
+      }
 
       if (slot.streakMesh.visible) {
         slot.streakMesh.position.copy(slot.boltMesh.position);
         slot.streakMesh.scale.set(
-          slot.isSuper ? 1.35 : 0.85,
-          slot.isSuper ? 1.35 : 0.85,
+          slot.isSuper ? 1.35 : slot.kind === 'arrow' ? 0.45 : 0.85,
+          slot.isSuper ? 1.35 : slot.kind === 'arrow' ? 0.45 : 0.85,
           (slot.isSuper ? 1.75 : 1.0) * (1 - t * 0.35),
         );
-        (slot.streakMesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, (1 - t) * 0.92);
+        (slot.streakMesh.material as THREE.MeshBasicMaterial).opacity = Math.max(
+          0,
+          (1 - t) * (slot.kind === 'arrow' ? 0.55 : 0.92),
+        );
       }
 
       if (slot.auraMesh.visible) {
@@ -1856,6 +2308,7 @@ export function createArenaVfxPool(scene: THREE.Scene, maxSlots = 6): ArenaVfxPo
         slot.auraMesh.visible = false;
         slot.boltMesh.visible = false;
         slot.streakMesh.visible = false;
+        slot.arrowMesh.visible = false;
       }
     }
   };
@@ -1865,12 +2318,18 @@ export function createArenaVfxPool(scene: THREE.Scene, maxSlots = 6): ArenaVfxPo
     auraGeo.dispose();
     boltGeo.dispose();
     streakGeo.dispose();
+    arrowShaftGeo.dispose();
+    arrowTipGeo.dispose();
+    arrowFletchGeo.dispose();
     pool.forEach((slot) => {
       (slot.ringMesh.material as THREE.Material).dispose();
       (slot.auraMesh.material as THREE.Material).dispose();
       (slot.boltMesh.material as THREE.Material).dispose();
       (slot.streakMesh.material as THREE.Material).dispose();
-      scene.remove(slot.ringMesh, slot.auraMesh, slot.boltMesh, slot.streakMesh);
+      slot.arrowShaftMat.dispose();
+      slot.arrowTipMat.dispose();
+      slot.arrowFletchMat.dispose();
+      scene.remove(slot.ringMesh, slot.auraMesh, slot.boltMesh, slot.streakMesh, slot.arrowMesh);
     });
   };
 

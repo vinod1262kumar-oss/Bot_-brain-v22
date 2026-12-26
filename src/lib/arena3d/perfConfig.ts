@@ -1,10 +1,13 @@
 import * as THREE from 'three';
 
+export type ArenaQualityTier = 'desktop-high' | 'mobile-balanced' | 'low-mem';
+
 export interface ArenaPerfProfile {
   webglSupported: boolean;
   isSoftwareGl: boolean;
   isMobileViewport: boolean;
   isLowMemMobile: boolean;
+  qualityTier: ArenaQualityTier;
   maxDpr: number;
   antialias: boolean;
   shadowsEnabled: boolean;
@@ -14,6 +17,14 @@ export interface ArenaPerfProfile {
   crowdCount: number;
   sparkCount: number;
   flameUpdateIntervalSec: number;
+  proceduralTexSize: 512 | 1024;
+  enablePostProcessing: boolean;
+  enableGodRays: boolean;
+  enableRibbonTrails: boolean;
+  enableDynamicCombatLight: boolean;
+  ambientDustCount: number;
+  maxSmokePuffs: number;
+  maxDebrisChips: number;
 }
 
 /**
@@ -69,6 +80,13 @@ export function getArenaPerfProfile(desktopMaxDpr = 1.75): ArenaPerfProfile {
     isMobileViewport &&
     (deviceMem === undefined || Number.isNaN(deviceMem) || deviceMem <= 4);
 
+  const qualityTier: ArenaQualityTier =
+    isSoftwareGl || isLowMemMobile
+      ? 'low-mem'
+      : isMobileViewport
+        ? 'mobile-balanced'
+        : 'desktop-high';
+
   // Target DPR 1.0 on mobile & software GL; preserve higher DPR on desktop GPUs.
   const maxDpr = isSoftwareGl || isMobileViewport ? 1.0 : desktopMaxDpr;
 
@@ -83,11 +101,21 @@ export function getArenaPerfProfile(desktopMaxDpr = 1.75): ArenaPerfProfile {
   const sparkCount = isSoftwareGl ? 24 : isMobileViewport ? 28 : 56;
   const flameUpdateIntervalSec = isMobileViewport ? 1 / 20 : 0;
 
+  const proceduralTexSize: 512 | 1024 = qualityTier === 'desktop-high' ? 1024 : 512;
+  const enablePostProcessing = qualityTier === 'desktop-high';
+  const enableGodRays = !isSoftwareGl && qualityTier !== 'low-mem';
+  const enableRibbonTrails = true;
+  const enableDynamicCombatLight = !isSoftwareGl;
+  const ambientDustCount = qualityTier === 'desktop-high' ? 68 : qualityTier === 'mobile-balanced' ? 38 : 20;
+  const maxSmokePuffs = qualityTier === 'desktop-high' ? 34 : qualityTier === 'mobile-balanced' ? 20 : 12;
+  const maxDebrisChips = qualityTier === 'desktop-high' ? 32 : qualityTier === 'mobile-balanced' ? 18 : 10;
+
   return {
     webglSupported,
     isSoftwareGl,
     isMobileViewport,
     isLowMemMobile,
+    qualityTier,
     maxDpr,
     antialias,
     shadowsEnabled,
@@ -97,6 +125,14 @@ export function getArenaPerfProfile(desktopMaxDpr = 1.75): ArenaPerfProfile {
     crowdCount,
     sparkCount,
     flameUpdateIntervalSec,
+    proceduralTexSize,
+    enablePostProcessing,
+    enableGodRays,
+    enableRibbonTrails,
+    enableDynamicCombatLight,
+    ambientDustCount,
+    maxSmokePuffs,
+    maxDebrisChips,
   };
 }
 

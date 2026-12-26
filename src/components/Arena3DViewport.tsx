@@ -1,6 +1,11 @@
 import React, {forwardRef, useEffect, useImperativeHandle, useRef, useState} from 'react';
 import * as THREE from 'three';
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
+import {EffectComposer} from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import {RenderPass} from 'three/examples/jsm/postprocessing/RenderPass.js';
+import {UnrealBloomPass} from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+import {ShaderPass} from 'three/examples/jsm/postprocessing/ShaderPass.js';
+import {OutputPass} from 'three/examples/jsm/postprocessing/OutputPass.js';
 import {buildColiseumEnvironment, type ColiseumEnvironmentHandle} from '@/src/lib/arena3d/coliseumScene';
 import {
   buildArticulatedCharacter,
@@ -8,9 +13,77 @@ import {
   type ArenaVfxPoolHandle,
   type ArticulatedCharacterRig,
   type CharacterAnimState,
+  type CharacterModelLoadState,
 } from '@/src/lib/arena3d/characterRig3d';
+import {
+  createArenaParticleSystem,
+  createRibbonTrail,
+  resolveCombatPalette,
+  type ArenaParticleSystemHandle,
+} from '@/src/lib/arena3d/arenaVfxEngine';
 import {getArenaPerfProfile, scheduleAfterSoftwareDraw} from '@/src/lib/arena3d/perfConfig';
 import type {ArenaAbilitySlot, ArenaCameraPreset} from '@/src/lib/types';
+
+/**
+ * Lightweight linear-HDR cinematic color grading + subtle vignette + impact-gated radial edge motion blur.
+ * `uMotionBlur` stays strictly 0.0 during normal play and briefly pulses on heavy hits/superpowers.
+ * OutputPass runs afterward so ACESFilmicToneMapping + linear->sRGB happens exactly once.
+ */
+const CINEMATIC_GRADE_SHADER = {
+  uniforms: {
+    tDiffuse: {value: null},
+    uMotionBlur: {value: 0.0},
+    uVignette: {value: 0.14},
+    uSaturation: {value: 1.07},
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform sampler2D tDiffuse;
+    uniform float uMotionBlur;
+    uniform float uVignette;
+    uniform float uSaturation;
+    varying vec2 vUv;
+
+    void main() {
+      vec2 centered = vUv - vec2(0.5);
+      float dist = length(centered);
+      vec3 col;
+
+      if (uMotionBlur > 0.002) {
+        // Restrained edge-weighted radial smear (preserves crisp center & fighters)
+        float edgeMask = smoothstep(0.22, 0.72, dist);
+        vec2 dir = centered * (uMotionBlur * edgeMask * 0.018);
+        col = texture2D(tDiffuse, vUv).rgb * 0.40;
+        col += texture2D(tDiffuse, vUv - dir * 0.65).rgb * 0.24;
+        col += texture2D(tDiffuse, vUv - dir * 1.3).rgb * 0.18;
+        col += texture2D(tDiffuse, vUv + dir * 0.55).rgb * 0.18;
+      } else {
+        col = texture2D(tDiffuse, vUv).rgb;
+      }
+
+      // Subtle warm sunlit highlights / cool shadow split tone in linear space
+      float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      vec3 warmHigh = vec3(1.03, 1.01, 0.96);
+      vec3 coolShadow = vec3(0.96, 0.98, 1.03);
+      col *= mix(coolShadow, warmHigh, smoothstep(0.08, 0.68, luma));
+
+      // Gentle saturation lift without neon clipping
+      col = mix(vec3(luma), col, uSaturation);
+
+      // Soft cinematic corner vignette
+      float vig = 1.0 - smoothstep(0.46, 0.96, dist) * uVignette;
+      col *= vig;
+
+      gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
+    }
+  `,
+};
 
 export type MotionCamStatus =
   | 'disabled'
@@ -171,6 +244,8 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
     const [webglFailed, setWebglFailed] = useState(false);
     const [contextVersion, setContextVersion] = useState(0);
     const [popups, setPopups] = useState<DamagePopupItem[]>([]);
+    const [heroModelState, setHeroModelState] = useState<CharacterModelLoadState>({status: 'ready'});
+    const [oppModelState, setOppModelState] = useState<CharacterModelLoadState>({status: 'ready'});
     const popupSeqRef = useRef(1);
     const popupTimerRef = useRef<number[]>([]);
 
@@ -180,6 +255,8 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
     const cameraPresetRef = useRef(cameraPreset);
     const matchIdRef = useRef(matchId);
     const heroIdRef = useRef(heroId);
+    const opponentIdRef = useRef(opponentId);
+    opponentIdRef.current = opponentId;
     const remoteOppModeRef = useRef(remoteOpponentMode);
     const onDistanceRef = useRef(onDistanceUpdate);
     const onCameraSyncRef = useRef(onCameraPresetSync);
@@ -252,6 +329,8 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
     const heroFloorRingRef = useRef<THREE.Mesh | null>(null);
     const oppFloorRingRef = useRef<THREE.Mesh | null>(null);
     const vfxRef = useRef<ArenaVfxPoolHandle | null>(null);
+    const particlesRef = useRef<ArenaParticleSystemHandle | null>(null);
+    const motionBlurKickRef = useRef<number>(0);
     const pendingHeroImpactRef = useRef<{
       vfxKind: ArenaAbilitySlot['vfxKind'];
       accentHex: string;
@@ -524,47 +603,71 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           const hRig = heroRigRef.current;
           const oRig = oppRigRef.current;
           if (!hRig) return;
-          const isSuperpower = anim === 'superpower_1' || anim === 'superpower_2';
+          const isRam = heroIdRef.current === 'shri-ram';
+          const isSuperpower =
+            anim === 'superpower_1' || anim === 'superpower_2' || anim === 'superpower_3';
           const isSuper = anim === 'attack_super' || isSuperpower;
           const dur =
-            anim === 'superpower_2'
-              ? 1.18
-              : anim === 'superpower_1'
-                ? 1.05
-                : anim === 'attack_super'
-                  ? 0.8
-                  : anim === 'attack_basic'
-                    ? 0.56
-                    : 0.45;
+            anim === 'superpower_3'
+              ? 1.38
+              : anim === 'superpower_2'
+                ? isRam
+                  ? 1.22
+                  : 1.18
+                : anim === 'superpower_1'
+                  ? isRam
+                    ? 1.12
+                    : 1.05
+                  : anim === 'attack_super'
+                    ? isRam
+                      ? 0.88
+                      : 0.8
+                    : anim === 'attack_basic'
+                      ? isRam
+                        ? 0.72
+                        : 0.56
+                      : 0.45;
           hRig.setAnimState(anim, dur);
 
           const isAttack =
             anim === 'attack_basic' || anim === 'attack_super' || isSuperpower;
+          const usesCharacterVfxRig = heroIdRef.current === 'bhima' || isRam;
           if (isAttack && deferImpact) {
-            pendingHeroImpactRef.current = vfxKind
-              ? {
-                  vfxKind: heroIdRef.current === 'bhima' && !isSuperpower && vfxKind === 'flame'
-                    ? 'slash'
-                    : vfxKind,
-                  accentHex: isSuperpower ? '#D97706' : accentHex,
-                  isSuperpower,
-                }
-              : null;
+            pendingHeroImpactRef.current =
+              vfxKind && !(usesCharacterVfxRig && isSuperpower)
+                ? {
+                    vfxKind:
+                      heroIdRef.current === 'bhima' && !isSuperpower && vfxKind === 'flame'
+                        ? 'slash'
+                        : vfxKind,
+                    accentHex: isRam ? '#A855F7' : heroIdRef.current === 'bhima' ? '#D97706' : accentHex,
+                    isSuperpower,
+                  }
+                : null;
           } else if (vfxKind && oRig && vfxRef.current) {
             const safeVfx =
               heroIdRef.current === 'bhima' && !isSuperpower && vfxKind === 'flame'
                 ? 'slash'
                 : vfxKind;
-            vfxRef.current.spawnEffect(hRig.root.position, oRig.root.position, safeVfx, accentHex, {
-              isSuper: isSuper && heroIdRef.current !== 'bhima',
-              heroId: heroIdRef.current,
-            });
+            if (!(usesCharacterVfxRig && isSuperpower)) {
+              vfxRef.current.spawnEffect(hRig.root.position, oRig.root.position, safeVfx, accentHex, {
+                isSuper: isSuper && !usesCharacterVfxRig,
+                heroId: heroIdRef.current,
+              });
+            }
             if (isSuper) {
-              envRef.current?.setAbilityCameraKick(0.58);
-              envRef.current?.triggerScreenShake(0.26);
+              envRef.current?.setAbilityCameraKick(anim === 'superpower_3' ? 0.96 : 0.58);
+              envRef.current?.triggerScreenShake(anim === 'superpower_3' ? 0.44 : 0.26);
+              motionBlurKickRef.current = Math.max(motionBlurKickRef.current, anim === 'superpower_3' ? 0.85 : 0.55);
             } else if (anim === 'attack_basic') {
               envRef.current?.setAbilityCameraKick(0.24);
               envRef.current?.triggerScreenShake(0.14);
+            }
+            if (particlesRef.current) {
+              particlesRef.current.spawnImpactBurst(oRig.root.position, heroIdRef.current, {
+                intensity: isSuperpower ? 'superpower' : isSuper ? 'heavy' : 'light',
+                accentHex,
+              });
             }
           }
         },
@@ -572,21 +675,34 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           const hRig = heroRigRef.current;
           const oRig = oppRigRef.current;
           if (!oRig) return;
-          const isSuper = anim === 'attack_super' || anim === 'superpower_1' || anim === 'superpower_2';
+          const isSuperpower =
+            anim === 'superpower_1' || anim === 'superpower_2' || anim === 'superpower_3';
+          const isSuper = anim === 'attack_super' || isSuperpower;
           const dur =
-            anim === 'superpower_2'
-              ? 1.18
-              : anim === 'superpower_1'
-                ? 1.05
-                : isSuper
-                  ? 0.78
-                  : anim === 'attack_basic'
-                    ? 0.56
-                    : 0.45;
+            anim === 'superpower_3'
+              ? 1.38
+              : anim === 'superpower_2'
+                ? 1.22
+                : anim === 'superpower_1'
+                  ? 1.12
+                  : isSuper
+                    ? 0.88
+                    : anim === 'attack_basic'
+                      ? 0.72
+                      : 0.45;
           oRig.setAnimState(anim, dur);
-          if (vfxKind && hRig && vfxRef.current) {
+          const usesOppCharacterVfxRig =
+            opponentIdRef.current === 'bhima' || opponentIdRef.current === 'shri-ram';
+          if (vfxKind && hRig && vfxRef.current && !(usesOppCharacterVfxRig && isSuperpower)) {
             vfxRef.current.spawnEffect(oRig.root.position, hRig.root.position, vfxKind, accentHex, {
-              isSuper,
+              isSuper: isSuper && !usesOppCharacterVfxRig,
+              heroId: opponentIdRef.current,
+            });
+          }
+          if (hRig && particlesRef.current && (anim === 'attack_basic' || isSuper)) {
+            particlesRef.current.spawnImpactBurst(hRig.root.position, opponentIdRef.current, {
+              intensity: isSuperpower ? 'superpower' : isSuper ? 'heavy' : 'light',
+              accentHex,
             });
           }
           if (anim === 'hit') {
@@ -713,7 +829,6 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           cameraPresetRef.current === 'firstPerson'
         ) {
           cameraPresetRef.current = 'chase';
-          envRef.current?.setCameraPreset('chase', hRig.root.position, oRig.root.position);
           hRig.setFirstPersonHidden(false);
           if (heroFloorRingRef.current) heroFloorRingRef.current.visible = true;
           onCameraSyncRef.current?.('chase');
@@ -723,28 +838,50 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           oRig.setShieldActive(false);
           hRig.setAnimState('victory', 120);
           oRig.setAnimState('defeat', 120);
+          envRef.current?.frameFightEnd(oRig.root.position, hRig.root.position);
         } else if (matchStatus === 'defeat') {
           hRig.setShieldActive(false);
           oRig.setShieldActive(false);
           hRig.setAnimState('defeat', 120);
           oRig.setAnimState('victory', 120);
+          envRef.current?.frameFightEnd(hRig.root.position, oRig.root.position);
         } else if (matchStatus === 'draw') {
           hRig.setShieldActive(false);
           oRig.setShieldActive(false);
           hRig.setAnimState('idle', 10);
           oRig.setAnimState('idle', 10);
+        } else if (matchStatus === 'active') {
+          if (hRig.getAnimState() === 'defeat' || hRig.getAnimState() === 'victory') {
+            hRig.setAnimState('idle', 0);
+          }
+          if (oRig.getAnimState() === 'defeat' || oRig.getAnimState() === 'victory') {
+            oRig.setAnimState('idle', 0);
+          }
+          envRef.current?.setCameraPreset(
+            cameraPresetRef.current,
+            hRig.root.position,
+            oRig.root.position,
+          );
         }
       };
 
       if (matchStatus === 'victory' || matchStatus === 'defeat') {
         const hState = hRig.getAnimState();
-        const finishingAttack =
-          hState === 'attack_super' ||
-          hState === 'superpower_1' ||
-          hState === 'superpower_2' ||
-          oRig.getAnimState() === 'attack_basic';
-        if (finishingAttack) {
-          const timer = window.setTimeout(applyEndPose, 650);
+        const oState = oRig.getAnimState();
+        const delayMs =
+          hState === 'superpower_3' || oState === 'superpower_3'
+            ? 1450
+            : hState === 'superpower_2' || oState === 'superpower_2'
+              ? 1280
+              : hState === 'superpower_1' || oState === 'superpower_1'
+                ? 1180
+                : hState === 'attack_super' || oState === 'attack_super'
+                  ? 820
+                  : hState === 'attack_basic' || oState === 'attack_basic'
+                    ? 600
+                    : 0;
+        if (delayMs > 0) {
+          const timer = window.setTimeout(applyEndPose, delayMs);
           return () => window.clearTimeout(timer);
         }
       }
@@ -826,7 +963,7 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
       renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, perf.maxDpr));
       renderer.outputColorSpace = THREE.SRGBColorSpace;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 1.06;
+      renderer.toneMappingExposure = 1.1;
       renderer.shadowMap.enabled = perf.shadowsEnabled;
       renderer.shadowMap.type = perf.shadowMapType;
       renderer.domElement.style.display = 'block';
@@ -941,6 +1078,44 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
       const vfxPool = createArenaVfxPool(scene, 6);
       vfxRef.current = vfxPool;
 
+      const particleSystem = createArenaParticleSystem({
+        smokeSprite: env.pbrMaps.smokePuffSprite,
+        sparkSprite: env.pbrMaps.sparkSprite,
+        ambientDustCount: perf.ambientDustCount,
+        maxSmokePuffs: perf.maxSmokePuffs,
+        maxDebrisChips: perf.maxDebrisChips,
+        maxSparks: perf.qualityTier === 'desktop-high' ? 84 : perf.qualityTier === 'mobile-balanced' ? 52 : 28,
+        brazierPositions: env.brazierPositions,
+        enableDynamicLight: perf.enableDynamicCombatLight,
+      });
+      scene.add(particleSystem.group);
+      particlesRef.current = particleSystem;
+
+      // Dynamic ribbon weapon trails (strictly active during swings/leaps — zero idle trails)
+      const heroWeaponTrail = createRibbonTrail(12, '#FDE68A', 0.62);
+      const oppWeaponTrail = createRibbonTrail(10, '#FCA5A5', 0.5);
+      if (perf.enableRibbonTrails) {
+        scene.add(heroWeaponTrail.mesh, oppWeaponTrail.mesh);
+      }
+
+      // Desktop-high selective post-processing (mobile & software GL stay direct renderer.render)
+      let composer: EffectComposer | null = null;
+      let bloomPass: UnrealBloomPass | null = null;
+      let gradePass: ShaderPass | null = null;
+      if (perf.enablePostProcessing) {
+        composer = new EffectComposer(renderer);
+        composer.setPixelRatio(Math.min(window.devicePixelRatio || 1, perf.maxDpr));
+        composer.setSize(width, height);
+        const renderPass = new RenderPass(scene, camera);
+        bloomPass = new UnrealBloomPass(new THREE.Vector2(width, height), 0.24, 0.36, 0.94);
+        gradePass = new ShaderPass(CINEMATIC_GRADE_SHADER);
+        const outputPass = new OutputPass();
+        composer.addPass(renderPass);
+        composer.addPass(bloomPass);
+        composer.addPass(gradePass);
+        composer.addPass(outputPass);
+      }
+
       env.setCameraPreset(cameraPresetRef.current);
 
       if (!isSoftwareGl) {
@@ -966,6 +1141,13 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           camera.aspect = w / h;
           camera.updateProjectionMatrix();
           renderer.setSize(w, h, false);
+          if (composer) {
+            composer.setPixelRatio(pixelRatio);
+            composer.setSize(w, h);
+          }
+          if (bloomPass) {
+            bloomPass.resolution.set(w, h);
+          }
         }
       };
 
@@ -1000,6 +1182,8 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
       const oppMoveVec = new THREE.Vector3();
       const tangentVec = new THREE.Vector3();
       const projScratch = new THREE.Vector3();
+      const trailPosScratch = new THREE.Vector3();
+      const trailWidthScratch = new THREE.Vector3(0, 0.24, 0);
       const worldUp = new THREE.Vector3(0, 1, 0);
 
       let prevMs = performance.now();
@@ -1011,6 +1195,9 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
       let cancelSoftDraw: (() => void) | null = null;
       let contextLost = false;
       let disposed = false;
+      let wasHeroJumping = false;
+      let rollingFrameMs = 16.7;
+      let ambientDustScale = 1.0;
       const maxArenaRadius = env.fightingPlatformRadius - 1.05;
 
       const badgeCache = new WeakMap<HTMLDivElement, {x: string; y: string; op: string}>();
@@ -1153,6 +1340,7 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
                   oppStateNow === 'attack_super' ||
                   oppStateNow === 'superpower_1' ||
                   oppStateNow === 'superpower_2' ||
+                  oppStateNow === 'superpower_3' ||
                   oppStateNow === 'hit' ||
                   oppStateNow === 'victory' ||
                   oppStateNow === 'defeat';
@@ -1173,6 +1361,9 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
               const oppBusy =
                 oppState === 'attack_basic' ||
                 oppState === 'attack_super' ||
+                oppState === 'superpower_1' ||
+                oppState === 'superpower_2' ||
+                oppState === 'superpower_3' ||
                 oppState === 'hit' ||
                 oppState === 'intro';
 
@@ -1268,17 +1459,80 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           heroFloorRing.position.set(heroRig.root.position.x, 0.025, heroRig.root.position.z);
           oppFloorRing.position.set(oppRig.root.position.x, 0.025, oppRig.root.position.z);
 
-          heroRig.update(elapsedSec, pausedRef.current ? 0 : dt);
-          oppRig.update(elapsedSec, pausedRef.current ? 0 : dt);
+          heroRig.update(elapsedSec, pausedRef.current ? 0 : dt, oppRig.root.position);
+          oppRig.update(elapsedSec, pausedRef.current ? 0 : dt, heroRig.root.position);
           vfxPool.update(pausedRef.current ? 0 : dt);
+
+          // Landing dust puff when hero touches down from a jump
+          const isHeroJumpingNow = heroRig.isJumping();
+          if (wasHeroJumping && !isHeroJumpingNow && !pausedRef.current) {
+            particleSystem.spawnImpactBurst(heroRig.root.position, heroIdRef.current, {
+              intensity: 'dust',
+            });
+          }
+          wasHeroJumping = isHeroJumpingNow;
+
+          // Dynamic weapon ribbon trails strictly active during attack swings or jumps
+          if (perf.enableRibbonTrails) {
+            const hAnim = heroRig.getAnimState();
+            const hTrailActive =
+              !isFpNow &&
+              !pausedRef.current &&
+              (hAnim === 'attack_basic' ||
+                hAnim === 'attack_super' ||
+                hAnim === 'superpower_1' ||
+                hAnim === 'superpower_2' ||
+                hAnim === 'superpower_3');
+            if (hTrailActive && heroRig.getWeaponTipWorldPos(trailPosScratch)) {
+              const pal = resolveCombatPalette(heroIdRef.current);
+              heroWeaponTrail.setColor(pal.spark, hAnim === 'attack_basic' ? 0.48 : 0.72);
+              trailWidthScratch.set(0, hAnim === 'attack_basic' ? 0.22 : 0.34, 0);
+              heroWeaponTrail.pushSample(trailPosScratch, trailWidthScratch);
+            }
+            heroWeaponTrail.update(dt, hTrailActive);
+
+            const oAnim = oppRig.getAnimState();
+            const oTrailActive =
+              !pausedRef.current &&
+              (oAnim === 'attack_basic' ||
+                oAnim === 'attack_super' ||
+                oAnim === 'superpower_1' ||
+                oAnim === 'superpower_2' ||
+                oAnim === 'superpower_3');
+            if (oTrailActive && oppRig.getWeaponTipWorldPos(trailPosScratch)) {
+              const oPal = resolveCombatPalette(opponentIdRef.current, '#EF4444');
+              oppWeaponTrail.setColor(oPal.secondary, oAnim === 'attack_basic' ? 0.4 : 0.6);
+              trailWidthScratch.set(0, oAnim === 'attack_basic' ? 0.18 : 0.28, 0);
+              oppWeaponTrail.pushSample(trailPosScratch, trailWidthScratch);
+            }
+            oppWeaponTrail.update(dt, oTrailActive);
+          }
+
+          // Lightweight rolling frame-time dust governor for mobile devices
+          if (perf.isMobileViewport && !pausedRef.current) {
+            rollingFrameMs = rollingFrameMs * 0.9 + dt * 1000 * 0.1;
+            const targetDust = rollingFrameMs > 42 ? 0.35 : rollingFrameMs > 30 ? 0.65 : 1.0;
+            ambientDustScale = THREE.MathUtils.damp(ambientDustScale, targetDust, 2.5, dt);
+            particleSystem.setAmbientDustScale(ambientDustScale);
+          }
+
           env.update(elapsedSec, dt, heroRig.root.position, oppRig.root.position, {
             heroEyeHeight: heroRig.getEyeHeight(),
             heroSpeedRatio,
-            heroGrounded: !heroRig.isJumping(),
+            heroGrounded: !isHeroJumpingNow,
           });
           controls.update();
 
-          renderer.render(scene, camera);
+          particleSystem.update(pausedRef.current ? 0 : dt, elapsedSec, camera.position);
+
+          if (composer && gradePass) {
+            motionBlurKickRef.current = THREE.MathUtils.damp(motionBlurKickRef.current, 0.0, 9.5, dt);
+            gradePass.uniforms.uMotionBlur.value = motionBlurKickRef.current;
+            composer.render();
+          } else {
+            motionBlurKickRef.current = 0;
+            renderer.render(scene, camera);
+          }
 
           const cw = container.clientWidth || lastViewportW;
           const ch = container.clientHeight || lastViewportH;
@@ -1302,7 +1556,11 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           }
         } else {
           controls.update();
-          renderer.render(scene, camera);
+          if (composer) {
+            composer.render();
+          } else {
+            renderer.render(scene, camera);
+          }
         }
 
         if (isSoftwareGl) {
@@ -1386,6 +1644,21 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
         oppRingGeo.dispose();
         oppRingMat.dispose();
         vfxPool.dispose();
+        particleSystem.dispose();
+        heroWeaponTrail.dispose();
+        oppWeaponTrail.dispose();
+        if (composer) {
+          composer.dispose();
+          composer = null;
+        }
+        if (bloomPass) {
+          bloomPass.dispose();
+          bloomPass = null;
+        }
+        if (gradePass) {
+          gradePass.dispose();
+          gradePass = null;
+        }
         if (heroRigRef.current) {
           scene.remove(heroRigRef.current.root);
           heroRigRef.current.dispose();
@@ -1410,6 +1683,7 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
         heroFloorRingRef.current = null;
         oppFloorRingRef.current = null;
         vfxRef.current = null;
+        particlesRef.current = null;
         prevHeroKeyRef.current = null;
         prevOppKeyRef.current = null;
       };
@@ -1441,33 +1715,62 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           stage: heroStage,
           auraHex: heroAuraHex,
           castShadow: perf.shadowsEnabled,
+          onModelState: (st) => {
+            if (heroIdRef.current === heroId) {
+              setHeroModelState(st);
+            }
+          },
           onImpact: (state) => {
             const pending = pendingHeroImpactRef.current;
             const oRig = oppRigRef.current;
             const hRig = heroRigRef.current;
-            const isSuperpower = state === 'superpower_1' || state === 'superpower_2';
+            const isRam = heroIdRef.current === 'shri-ram';
+            const isBhima = heroIdRef.current === 'bhima';
+            const isSuperpower =
+              state === 'superpower_1' || state === 'superpower_2' || state === 'superpower_3';
             const isSuper = state === 'attack_super' || isSuperpower;
             const isBasic = state === 'attack_basic';
             if ((isBasic || isSuper) && hRig && oRig) {
-              if (pending && vfxRef.current) {
+              if (pending && vfxRef.current && !((isBhima || isRam) && isSuperpower)) {
                 vfxRef.current.spawnEffect(
                   hRig.root.position,
                   oRig.root.position,
                   pending.vfxKind,
                   pending.accentHex,
-                  {isSuper: isSuperpower || (isSuper && heroIdRef.current !== 'bhima'), heroId: heroIdRef.current},
+                  {
+                    isSuper: isSuper && !isBhima && !isRam,
+                    heroId: heroIdRef.current,
+                  },
                 );
-                pendingHeroImpactRef.current = null;
               }
+              pendingHeroImpactRef.current = null;
               if (isSuperpower) {
-                envRef.current?.setAbilityCameraKick(state === 'superpower_2' ? 0.92 : 0.85);
-                envRef.current?.triggerScreenShake(state === 'superpower_2' ? 0.42 : 0.36);
+                envRef.current?.setAbilityCameraKick(
+                  state === 'superpower_3' ? 0.98 : state === 'superpower_2' ? 0.92 : 0.85,
+                );
+                envRef.current?.triggerScreenShake(
+                  state === 'superpower_3' ? 0.46 : state === 'superpower_2' ? 0.42 : 0.36,
+                );
+                motionBlurKickRef.current = Math.max(
+                  motionBlurKickRef.current,
+                  state === 'superpower_3' ? 0.92 : 0.65,
+                );
+                particlesRef.current?.spawnImpactBurst(oRig.root.position, heroIdRef.current, {
+                  intensity: 'superpower',
+                });
               } else if (state === 'attack_super') {
                 envRef.current?.setAbilityCameraKick(0.54);
                 envRef.current?.triggerScreenShake(0.24);
+                motionBlurKickRef.current = Math.max(motionBlurKickRef.current, 0.36);
+                particlesRef.current?.spawnImpactBurst(oRig.root.position, heroIdRef.current, {
+                  intensity: 'heavy',
+                });
               } else if (isBasic) {
-                envRef.current?.setAbilityCameraKick(heroIdRef.current === 'bhima' ? 0.32 : 0.22);
-                envRef.current?.triggerScreenShake(heroIdRef.current === 'bhima' ? 0.18 : 0.12);
+                envRef.current?.setAbilityCameraKick(isBhima ? 0.32 : 0.22);
+                envRef.current?.triggerScreenShake(isBhima ? 0.18 : 0.12);
+                particlesRef.current?.spawnImpactBurst(oRig.root.position, heroIdRef.current, {
+                  intensity: isBhima ? 'heavy' : 'light',
+                });
               }
             }
           },
@@ -1499,6 +1802,11 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
           stage: resolvedOppStage,
           auraHex: '#EF4444',
           castShadow: perf.shadowsEnabled,
+          onModelState: (st) => {
+            if (opponentIdRef.current === opponentId) {
+              setOppModelState(st);
+            }
+          },
         });
         nextOpp.root.position.set(ox, oy, oz);
         nextOpp.root.rotation.y = prevRotY;
@@ -1649,6 +1957,45 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
             <p className="mt-1 text-xs text-slate-300">
               Preparing sandstone fighting ring & 3D articulated champions
             </p>
+          </div>
+        ) : null}
+
+        {/* Non-blocking 3D GLB Streaming Indicator (never degrades to primitive sphere) */}
+        {sceneReady &&
+        !webglFailed &&
+        (heroModelState.status === 'loading' || oppModelState.status === 'loading') ? (
+          <div className="pointer-events-none absolute top-3 left-1/2 z-20 -translate-x-1/2 flex items-center gap-2 rounded-lg border border-amber-400/70 bg-[#081124]/95 px-3 py-1.5 text-[11px] font-bold text-amber-200 shadow-lg">
+            <span className="h-3 w-3 animate-spin rounded-full border-2 border-amber-300 border-t-transparent" />
+            <span>
+              Loading{' '}
+              {heroModelState.status === 'loading' ? heroName : opponentName} 3D model...
+            </span>
+          </div>
+        ) : null}
+
+        {/* Explicit GLB Failure + Retry Panel (never falls back to sphere silhouette) */}
+        {sceneReady &&
+        !webglFailed &&
+        (heroModelState.status === 'error' || oppModelState.status === 'error') ? (
+          <div className="absolute top-3 left-1/2 z-30 -translate-x-1/2 flex max-w-md flex-col items-center gap-2 rounded-xl border-2 border-rose-400 bg-[#1B0B14]/96 px-4 py-3 text-center shadow-2xl">
+            <p className="text-xs font-extrabold uppercase tracking-wider text-rose-200">
+              3D Model Failed to Load ({heroModelState.status === 'error' ? heroName : opponentName})
+            </p>
+            <p className="text-[11px] text-rose-100/90">
+              {heroModelState.status === 'error'
+                ? heroModelState.detail
+                : oppModelState.detail}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                if (heroModelState.status === 'error') heroRigRef.current?.retryModelLoad();
+                if (oppModelState.status === 'error') oppRigRef.current?.retryModelLoad();
+              }}
+              className="cursor-pointer rounded-lg border border-amber-300 bg-amber-500 px-3 py-1 text-[11px] font-extrabold text-[#081124] hover:bg-amber-400"
+            >
+              Retry 3D Model
+            </button>
           </div>
         ) : null}
 

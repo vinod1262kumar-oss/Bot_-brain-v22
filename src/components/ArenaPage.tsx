@@ -266,6 +266,8 @@ export function ArenaPage({
 
   const [windupActive, setWindupActive] = useState(false);
   const [recoveryActive, setRecoveryActive] = useState(false);
+  const [resultOverlayVisible, setResultOverlayVisible] = useState(false);
+  const [resultCardCollapsed, setResultCardCollapsed] = useState(false);
 
   const aiBusyRef = useRef(false);
   const timeoutSubmittedRef = useRef<string | null>(null);
@@ -415,7 +417,11 @@ export function ArenaPage({
   );
 
   const effectivePaused =
-    Boolean(activeMatch?.paused) || localPaused || Boolean(pendingAttack);
+    Boolean(activeMatch?.paused) ||
+    localPaused ||
+    Boolean(pendingAttack) ||
+    Boolean(challengeOutcome) ||
+    Boolean(pendingSubjectPromptSlot);
 
   const combatPhase = deriveArenaCombatPhase({
     matchStatus: activeMatch?.status,
@@ -457,6 +463,28 @@ export function ArenaPage({
       answerSubmitLockRef.current = false;
     }
   }, [activeMatch, effectivePaused, pendingAttack, challengeOutcome, pendingSubjectPromptSlot, clearCombatTimers]);
+
+  // Let superpower impact + defeat collapse + Defeat VFX + victory camera play cleanly before showing result card
+  useEffect(() => {
+    const status = activeMatch?.status;
+    if (!status || status === 'active') {
+      setResultOverlayVisible(false);
+      setResultCardCollapsed(false);
+      return;
+    }
+    const lastHeroLog = [...(activeMatch?.combatLog ?? [])]
+      .reverse()
+      .find((entry) => entry.actor === 'hero');
+    const endedOnSuperpower =
+      lastHeroLog?.tier === 'epic' ||
+      lastHeroLog?.tier === 'ultimate' ||
+      (activeMatch?.heroId === 'shri-ram' && lastHeroLog?.tier === 'rare');
+    const delayMs = endedOnSuperpower ? 2150 : 1350;
+    const timer = window.setTimeout(() => {
+      setResultOverlayVisible(true);
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [activeMatch?.matchId, activeMatch?.status, activeMatch?.combatLog, activeMatch?.heroId]);
 
   const loadArena = useCallback(async () => {
     setLoading(true);
@@ -736,6 +764,13 @@ export function ArenaPage({
 
   const getHeroAnimForSlot = (heroId: string, tier: ArenaAbilitySlot['tier']) => {
     const isSuperpower = tier === 'epic' || tier === 'ultimate';
+    if (heroId === 'shri-ram') {
+      if (tier === 'basic') return 'attack_basic' as const;
+      if (tier === 'advanced') return 'attack_super' as const;
+      if (tier === 'rare') return 'superpower_1' as const;
+      if (tier === 'epic') return 'superpower_2' as const;
+      return 'superpower_3' as const;
+    }
     if (heroId === 'bhima') {
       if (tier === 'basic') return 'attack_basic' as const;
       if (tier === 'advanced' || tier === 'rare') return 'attack_super' as const;
@@ -897,6 +932,16 @@ export function ArenaPage({
           arenaState?: ArenaStateResponse;
         };
         if (res.ok && data.match) {
+          // Never let a stale in-flight AI tick overwrite or dismiss an open/pending question
+          if (
+            pendingAttackRef.current ||
+            challengeReqLockRef.current ||
+            answerSubmitLockRef.current ||
+            activeMatchRef.current?.pendingChallenge ||
+            activeMatchRef.current?.matchId !== data.match.matchId
+          ) {
+            return;
+          }
           if (data.struck) {
             viewportRef.current?.triggerOpponentAnim('attack_basic', 'flame', '#F97316');
             const isBlocked = Boolean(data.blocked ?? playerDefending);
@@ -961,6 +1006,8 @@ export function ArenaPage({
     setPendingSubjectPromptSlot(null);
     setSelectedOptionIdx(null);
     setRequestingChallenge(true);
+    const reqController = new AbortController();
+    const reqTimeoutId = window.setTimeout(() => reqController.abort(), 8500);
     try {
       const pos = viewportRef.current?.getPositions();
       const token = await getIdToken();
@@ -970,6 +1017,7 @@ export function ArenaPage({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
+        signal: reqController.signal,
         body: JSON.stringify({
           matchId: activeMatch.matchId,
           slotId,
@@ -1010,9 +1058,17 @@ export function ArenaPage({
       if (!activePendingId || pendingAttackRef.current?.pendingAttackId === activePendingId) {
         pendingAttackRef.current = null;
         setPendingAttack(null);
-        setError(err instanceof Error ? err.message : 'Unable to fetch challenge.');
+        const aborted = err instanceof DOMException && err.name === 'AbortError';
+        setError(
+          aborted
+            ? 'Question preparation timed out — please tap your attack button again.'
+            : err instanceof Error
+              ? err.message
+              : 'Unable to fetch challenge.',
+        );
       }
     } finally {
+      window.clearTimeout(reqTimeoutId);
       challengeReqLockRef.current = false;
       setRequestingChallenge(false);
     }
@@ -1033,6 +1089,8 @@ export function ArenaPage({
     answerSubmitLockRef.current = true;
     setSubmittingAnswer(true);
     setError(null);
+    const submitController = new AbortController();
+    const submitTimeoutId = window.setTimeout(() => submitController.abort(), 8500);
     try {
       const token = await getIdToken();
       const res = await fetch('/api/arena/challenge/answer', {
@@ -1041,6 +1099,7 @@ export function ArenaPage({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
+        signal: submitController.signal,
         body: JSON.stringify({
           matchId: activeMatch.matchId,
           challengeId: activeMatch.pendingChallenge.challengeId,
@@ -1055,7 +1114,7 @@ export function ArenaPage({
         error?: string;
       };
       if (!res.ok || !data.match || !data.outcome) {
-        setError(data.error || 'Could not grade your answer.');
+        setError(data.error || 'Could not grade your answer. Tap Submit & Strike to retry.');
         return;
       }
 
@@ -1078,21 +1137,33 @@ export function ArenaPage({
         if (targetSlot) {
           const playerAnim = getHeroAnimForSlot(data.match.heroId, targetSlot.tier);
           const isSuper = Boolean(targetSlot.isSuperpower);
+          const isRam = data.match.heroId === 'shri-ram';
+          const isBhima = data.match.heroId === 'bhima';
           viewportRef.current?.triggerPlayerAnim(
             playerAnim,
             targetSlot.vfxKind,
-            isSuper ? '#D97706' : data.match.heroId === 'bhima' ? '#F59E0B' : '#38BDF8',
+            isRam ? '#A855F7' : isBhima ? '#D97706' : isSuper ? '#D97706' : '#38BDF8',
             true,
           );
           if (data.outcome.hit && (data.outcome.damageDealt ?? 0) > 0) {
             const impactDelayMs =
-              playerAnim === 'superpower_2'
-                ? 600
-                : playerAnim === 'superpower_1'
-                  ? 520
-                  : playerAnim === 'attack_super'
-                    ? 380
-                    : 260;
+              playerAnim === 'superpower_3'
+                ? 740
+                : playerAnim === 'superpower_2'
+                  ? isRam
+                    ? 640
+                    : 600
+                  : playerAnim === 'superpower_1'
+                    ? isRam
+                      ? 640
+                      : 520
+                    : playerAnim === 'attack_super'
+                      ? isRam
+                        ? 500
+                        : 380
+                      : isRam
+                        ? 420
+                        : 260;
             if (impactTimerRef.current !== null) {
               window.clearTimeout(impactTimerRef.current);
             }
@@ -1132,8 +1203,16 @@ export function ArenaPage({
         playArenaTone('miss', muted);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not evaluate challenge.');
+      const aborted = err instanceof DOMException && err.name === 'AbortError';
+      setError(
+        aborted
+          ? 'Answer verification timed out — please tap Submit & Strike again.'
+          : err instanceof Error
+            ? err.message
+            : 'Could not evaluate challenge.',
+      );
     } finally {
+      window.clearTimeout(submitTimeoutId);
       answerSubmitLockRef.current = false;
       setSubmittingAnswer(false);
     }
@@ -2365,75 +2444,98 @@ export function ArenaPage({
                   </div>
                 ) : null}
 
-                {/* END-OF-MATCH VICTORY / DEFEAT OVERLAY (Same 3D Characters Posing in Background!) */}
-                {activeMatch && activeMatch.status !== 'active' ? (
-                  <div className="absolute inset-0 z-30 flex items-center justify-center overflow-y-auto bg-[#060D1E]/85 p-3">
-                    <div className="my-auto max-h-full w-full max-w-md overflow-y-auto rounded-2xl border-2 border-amber-400 bg-[#0D1A37] p-4 text-center shadow-2xl sm:p-6">
-                      <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border-2 border-amber-400 bg-amber-500/20 sm:h-14 sm:w-14">
-                        {activeMatch.status === 'victory' ? (
-                          <Trophy className="h-7 w-7 text-amber-300 sm:h-8 sm:w-8" />
-                        ) : (
-                          <Swords className="h-7 w-7 text-sky-300 sm:h-8 sm:w-8" />
-                        )}
-                      </div>
-                      <h2 className="mt-2.5 text-xl font-black uppercase tracking-wider text-amber-300 sm:mt-3 sm:text-2xl">
-                        {activeMatch.status === 'victory'
-                          ? 'Arena Victory!'
-                          : activeMatch.status === 'draw'
-                            ? 'Honorable Draw!'
-                            : 'Valiant Defeat'}
-                      </h2>
-                      <p className="mt-1 text-xs text-slate-300">
-                        {activeMatch.heroName} vs {activeMatch.opponentName} ·{' '}
-                        {activeMatch.subject} ({activeMatch.questionDifficulty})
-                      </p>
+                {/* END-OF-MATCH VICTORY / DEFEAT DOCKED RESULT CARD (Keeps 3D Arena, Fallen Fighter & Defeat VFX Unobstructed) */}
+                {activeMatch && activeMatch.status !== 'active' && resultOverlayVisible ? (
+                  <div className="pointer-events-none absolute inset-x-0 bottom-2 z-30 flex justify-center px-3 sm:bottom-4">
+                    {resultCardCollapsed ? (
+                      <button
+                        type="button"
+                        onClick={() => setResultCardCollapsed(false)}
+                        className="pointer-events-auto cursor-pointer rounded-full border-2 border-amber-400 bg-[#0D1A37]/95 px-4 py-2 text-xs font-black uppercase tracking-wider text-amber-300 shadow-2xl hover:bg-[#142752]"
+                      >
+                        Show Match Result ({activeMatch.status === 'victory' ? 'Victory' : activeMatch.status === 'draw' ? 'Draw' : 'Defeat'})
+                      </button>
+                    ) : (
+                      <div className="pointer-events-auto w-full max-w-md rounded-2xl border-2 border-amber-400 bg-[#0D1A37]/95 p-3.5 text-center shadow-2xl sm:p-4">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2.5 text-left">
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-amber-400 bg-amber-500/20">
+                              {activeMatch.status === 'victory' ? (
+                                <Trophy className="h-5 w-5 text-amber-300" />
+                              ) : (
+                                <Swords className="h-5 w-5 text-sky-300" />
+                              )}
+                            </div>
+                            <div>
+                              <h2 className="text-base font-black uppercase tracking-wider text-amber-300 sm:text-lg">
+                                {activeMatch.status === 'victory'
+                                  ? 'Arena Victory!'
+                                  : activeMatch.status === 'draw'
+                                    ? 'Honorable Draw!'
+                                    : 'Valiant Defeat'}
+                              </h2>
+                              <p className="text-[11px] text-slate-300">
+                                {activeMatch.heroName} vs {activeMatch.opponentName} ·{' '}
+                                {activeMatch.subject} ({activeMatch.questionDifficulty})
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setResultCardCollapsed(true)}
+                            className="cursor-pointer rounded-lg border border-slate-600 bg-[#122146] px-2.5 py-1 text-[10px] font-bold uppercase text-slate-200 hover:border-amber-400"
+                          >
+                            View 3D
+                          </button>
+                        </div>
 
-                      <div className="mt-3 grid grid-cols-3 gap-2 rounded-xl border border-slate-700 bg-[#081124] p-2.5 text-xs sm:mt-4 sm:p-3">
-                        <div>
-                          <div className="text-slate-400">Solved</div>
-                          <div className="mt-0.5 text-base font-black text-emerald-300 tabular-nums">
-                            {activeMatch.challengesSolved}/{activeMatch.challengesAttempted}
+                        <div className="mt-2.5 grid grid-cols-3 gap-2 rounded-xl border border-slate-700 bg-[#081124] p-2 text-[11px]">
+                          <div>
+                            <div className="text-slate-400">Solved</div>
+                            <div className="text-sm font-black text-emerald-300 tabular-nums">
+                              {activeMatch.challengesSolved}/{activeMatch.challengesAttempted}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-slate-400">Arena XP</div>
+                            <div className="text-sm font-black text-sky-300 tabular-nums">
+                              +{activeMatch.totalArenaXpEarned}
+                            </div>
+                          </div>
+                          <div>
+                            <div className="text-slate-400">
+                              {activeMatch.mode === 'ranked' ? 'Rank Pts' : 'Coins'}
+                            </div>
+                            <div className="text-sm font-black text-amber-300 tabular-nums">
+                              {activeMatch.mode === 'ranked'
+                                ? `${activeMatch.rankedPointsDelta >= 0 ? '+' : ''}${activeMatch.rankedPointsDelta}`
+                                : `+${activeMatch.coinsEarned}`}
+                            </div>
                           </div>
                         </div>
-                        <div>
-                          <div className="text-slate-400">Arena XP</div>
-                          <div className="mt-0.5 text-base font-black text-sky-300 tabular-nums">
-                            +{activeMatch.totalArenaXpEarned}
-                          </div>
-                        </div>
-                        <div>
-                          <div className="text-slate-400">
-                            {activeMatch.mode === 'ranked' ? 'Rank Pts' : 'Coins'}
-                          </div>
-                          <div className="mt-0.5 text-base font-black text-amber-300 tabular-nums">
-                            {activeMatch.mode === 'ranked'
-                              ? `${activeMatch.rankedPointsDelta >= 0 ? '+' : ''}${activeMatch.rankedPointsDelta}`
-                              : `+${activeMatch.coinsEarned}`}
-                          </div>
-                        </div>
-                      </div>
 
-                      <div className="mt-4 flex flex-wrap justify-center gap-2.5 sm:mt-5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onRequestArenaFullscreen?.();
-                            setImmersiveBattle(true);
-                            void handleStartBattle();
-                          }}
-                          className="cursor-pointer rounded-xl bg-amber-500 px-4 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-amber-400"
-                        >
-                          Battle Again
-                        </button>
-                        <button
-                          type="button"
-                          onClick={exitBattleToLobby}
-                          className="cursor-pointer rounded-xl border border-slate-600 bg-[#122146] px-4 py-2 text-xs font-bold text-slate-100 hover:border-amber-400"
-                        >
-                          Change Setup
-                        </button>
+                        <div className="mt-3 flex flex-wrap justify-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onRequestArenaFullscreen?.();
+                              setImmersiveBattle(true);
+                              void handleStartBattle();
+                            }}
+                            className="cursor-pointer rounded-xl bg-amber-500 px-4 py-1.5 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-amber-400"
+                          >
+                            Battle Again
+                          </button>
+                          <button
+                            type="button"
+                            onClick={exitBattleToLobby}
+                            className="cursor-pointer rounded-xl border border-slate-600 bg-[#122146] px-4 py-1.5 text-xs font-bold text-slate-100 hover:border-amber-400"
+                          >
+                            Change Setup
+                          </button>
+                        </div>
                       </div>
-                    </div>
+                    )}
                   </div>
                 ) : null}
               </div>
@@ -3050,6 +3152,14 @@ export function ArenaPage({
           className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#040915]/92 p-3 sm:p-4"
         >
           <div className="my-auto max-h-full w-full max-w-lg overflow-y-auto rounded-2xl border-2 border-amber-400 bg-[#0B152C] p-4 shadow-2xl sm:p-5">
+            {error ? (
+              <div
+                role="alert"
+                className="mb-3 rounded-xl border border-rose-500/60 bg-rose-950/90 px-3 py-2 text-xs font-semibold text-rose-100"
+              >
+                {error}
+              </div>
+            ) : null}
             {pendingAttack && !activeMatch?.pendingChallenge ? (
               <>
                 <div className="flex items-center justify-between gap-2">
@@ -3081,7 +3191,10 @@ export function ArenaPage({
                 <div className="mt-5 flex items-center justify-between gap-2">
                   <button
                     type="button"
-                    onClick={() => void handleDismissChallenge()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDismissChallenge();
+                    }}
                     className="cursor-pointer rounded-xl border border-slate-600 bg-[#122146] px-3.5 py-2 text-xs font-bold text-slate-300 hover:border-slate-400"
                   >
                     Cancel Attack
@@ -3128,7 +3241,11 @@ export function ArenaPage({
                     <button
                       key={`${idx}-${opt}`}
                       type="button"
-                      onClick={() => setSelectedOptionIdx(idx)}
+                      disabled={submittingAnswer}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedOptionIdx(idx);
+                      }}
                       className={cn(
                         'flex w-full cursor-pointer items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-left text-xs font-semibold transition sm:text-sm',
                         selectedOptionIdx === idx
@@ -3147,15 +3264,22 @@ export function ArenaPage({
                 <div className="mt-5 flex items-center justify-between gap-2">
                   <button
                     type="button"
-                    onClick={() => void handleDismissChallenge()}
-                    className="cursor-pointer rounded-xl border border-slate-600 bg-[#122146] px-3.5 py-2 text-xs font-bold text-slate-300 hover:border-slate-400"
+                    disabled={submittingAnswer}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDismissChallenge();
+                    }}
+                    className="cursor-pointer rounded-xl border border-slate-600 bg-[#122146] px-3.5 py-2 text-xs font-bold text-slate-300 hover:border-slate-400 disabled:opacity-50"
                   >
                     Cancel Attack
                   </button>
                   <button
                     type="button"
                     disabled={selectedOptionIdx === null || submittingAnswer}
-                    onClick={() => void handleSubmitChallengeAnswer()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleSubmitChallengeAnswer();
+                    }}
                     className="cursor-pointer rounded-xl bg-amber-500 px-5 py-2 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-amber-400 disabled:opacity-50"
                   >
                     {submittingAnswer ? 'Validating...' : 'Submit & Strike'}
@@ -3200,7 +3324,10 @@ export function ArenaPage({
 
                 <button
                   type="button"
-                  onClick={() => void handleDismissChallenge()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void handleDismissChallenge();
+                  }}
                   className="mt-5 w-full cursor-pointer rounded-xl bg-amber-500 py-2.5 text-xs font-black uppercase tracking-wider text-slate-950 hover:bg-amber-400"
                 >
                   Resume Coliseum Battle

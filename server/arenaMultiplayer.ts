@@ -74,6 +74,7 @@ export interface ArenaMultiplayerDeps {
   getPlayerProfile: (uid: string) => PvpPlayerProfile;
   generateQuestion: (params: {
     uid: string;
+    matchId?: string;
     subject: string;
     questionDifficulty: ArenaQuestionDifficulty;
     studentLevel: number;
@@ -83,6 +84,17 @@ export interface ArenaMultiplayerDeps {
     materialId: string | null;
     usedQuestionHashes: string[];
   }) => Promise<PvpQuestionResult>;
+  prewarmQuestions?: (params: {
+    uid: string;
+    matchId: string;
+    subject: string;
+    questionDifficulty: ArenaQuestionDifficulty;
+    studentLevel: number;
+    classLevel: string;
+    materialId: string | null;
+    usedQuestionHashes: string[];
+  }) => void;
+  clearMatchQuestions?: (matchId: string) => void;
   validateMaterialOwner: (uid: string, materialId: string) => boolean;
   isFutureSlot: (heroId: string) => boolean;
 }
@@ -102,6 +114,7 @@ interface StoredPvpLedger {
 
 interface PendingPvpChallenge {
   challengeId: string;
+  pendingAttackId?: string;
   slotId: string;
   tier: ArenaAbilityTier;
   abilityName: string;
@@ -273,11 +286,14 @@ const VALID_ANIMS = new Set<ArenaPvpPlayerPublic['anim']>([
   'run',
   'defend',
   'jump',
+  'landing',
+  'bow_aim',
   'intro',
   'attack_basic',
   'attack_super',
   'superpower_1',
   'superpower_2',
+  'superpower_3',
   'hit',
   'victory',
   'defeat',
@@ -414,6 +430,7 @@ export function attachArenaMultiplayer(server: HttpServer, deps: ArenaMultiplaye
     const pendingChallenge = you.pendingChallenge
       ? {
           challengeId: you.pendingChallenge.challengeId,
+          pendingAttackId: you.pendingChallenge.pendingAttackId,
           slotId: you.pendingChallenge.slotId,
           tier: you.pendingChallenge.tier,
           abilityName: you.pendingChallenge.abilityName,
@@ -478,6 +495,7 @@ export function attachArenaMultiplayer(server: HttpServer, deps: ArenaMultiplaye
     room.b.ratingDelta = deltaB;
     room.a.pendingChallenge = null;
     room.b.pendingChallenge = null;
+    deps.clearMatchQuestions?.(room.matchId);
 
     if (winnerSide === 'a') {
       room.a.anim = 'victory';
@@ -695,6 +713,26 @@ export function attachArenaMultiplayer(server: HttpServer, deps: ArenaMultiplaye
       sendToUser(b.uid, {type: 'queue_status', state: 'matched'});
       sendToUser(a.uid, {type: 'match_found', match: toPublicMatchFor(room, a.uid, nowMs)});
       sendToUser(b.uid, {type: 'match_found', match: toPublicMatchFor(room, b.uid, nowMs)});
+      deps.prewarmQuestions?.({
+        uid: a.uid,
+        matchId,
+        subject: a.subject,
+        questionDifficulty: a.questionDifficulty,
+        studentLevel: a.studentLevel,
+        classLevel: a.classLevel,
+        materialId: a.materialId,
+        usedQuestionHashes: [],
+      });
+      deps.prewarmQuestions?.({
+        uid: b.uid,
+        matchId,
+        subject: b.subject,
+        questionDifficulty: b.questionDifficulty,
+        studentLevel: b.studentLevel,
+        classLevel: b.classLevel,
+        materialId: b.materialId,
+        usedQuestionHashes: [],
+      });
       broadcastPresence();
     }
   };
@@ -939,11 +977,19 @@ export function attachArenaMultiplayer(server: HttpServer, deps: ArenaMultiplaye
         return;
       }
 
+      const rawAttackId =
+        typeof msg.pendingAttackId === 'string' ? msg.pendingAttackId.trim() : '';
+      const pendingAttackId =
+        rawAttackId && SAFE_ID_PATTERN.test(rawAttackId)
+          ? rawAttackId
+          : `pvpatk_${crypto.randomBytes(6).toString('hex')}`;
+
       me.requestingQuestion = true;
       me.challengesAttempted += 1;
       try {
         const generated = await deps.generateQuestion({
           uid,
+          matchId: room.matchId,
           subject: me.subject,
           questionDifficulty: me.questionDifficulty,
           studentLevel: me.studentLevel,
@@ -957,6 +1003,7 @@ export function attachArenaMultiplayer(server: HttpServer, deps: ArenaMultiplaye
         me.usedQuestionHashes.push(shortHash(generated.question.prompt.toLowerCase()));
         me.pendingChallenge = {
           challengeId: `pvpq_${crypto.randomBytes(8).toString('hex')}`,
+          pendingAttackId,
           slotId: slot.slotId,
           tier: slot.tier,
           abilityName: slot.name,
@@ -1016,7 +1063,30 @@ export function attachArenaMultiplayer(server: HttpServer, deps: ArenaMultiplaye
           me.abilityUses[ch.slotId] = (me.abilityUses[ch.slotId] ?? 0) + 1;
         }
         me.cooldownEndsAtMs[ch.slotId] = nowMs + tierCfg.cooldownMs;
-        me.anim = ch.tier === 'basic' ? 'attack_basic' : tierCfg.isSuperpower ? 'superpower_1' : 'attack_super';
+        me.anim =
+          me.heroId === 'shri-ram'
+            ? ch.tier === 'basic'
+              ? 'attack_basic'
+              : ch.tier === 'advanced'
+                ? 'attack_super'
+                : ch.tier === 'rare'
+                  ? 'superpower_1'
+                  : ch.tier === 'epic'
+                    ? 'superpower_2'
+                    : 'superpower_3'
+            : me.heroId === 'bhima'
+              ? ch.tier === 'basic'
+                ? 'attack_basic'
+                : ch.tier === 'epic'
+                  ? 'superpower_1'
+                  : ch.tier === 'ultimate'
+                    ? 'superpower_2'
+                    : 'attack_super'
+              : ch.tier === 'basic'
+                ? 'attack_basic'
+                : tierCfg.isSuperpower
+                  ? 'superpower_1'
+                  : 'attack_super';
         if (hit) opp.anim = 'hit';
         room.combatLog.push({
           id: `ev_${crypto.randomBytes(4).toString('hex')}`,
@@ -1046,6 +1116,7 @@ export function attachArenaMultiplayer(server: HttpServer, deps: ArenaMultiplaye
         type: 'attack_outcome',
         outcome: {
           challengeId: ch.challengeId,
+          pendingAttackId: ch.pendingAttackId,
           slotId: ch.slotId,
           abilityName: ch.abilityName,
           isCorrect,
@@ -1071,6 +1142,16 @@ export function attachArenaMultiplayer(server: HttpServer, deps: ArenaMultiplaye
       if (opp.hp <= 0) {
         finishRoom(room, me.side, 'ko');
       } else {
+        deps.prewarmQuestions?.({
+          uid: me.uid,
+          matchId: room.matchId,
+          subject: me.subject,
+          questionDifficulty: me.questionDifficulty,
+          studentLevel: me.studentLevel,
+          classLevel: me.classLevel,
+          materialId: me.materialId,
+          usedQuestionHashes: me.usedQuestionHashes,
+        });
         broadcastRoom(room, nowMs);
       }
       return;

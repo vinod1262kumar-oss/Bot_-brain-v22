@@ -7,6 +7,7 @@ import * as THREE from 'three';
 import {GLTFLoader} from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {DRACOLoader} from 'three/examples/jsm/loaders/DRACOLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
+import {enhanceGlbCharacterMaterials} from '@/src/lib/arena3d/pbrMaterials';
 
 export interface WeaponSocketConfig {
   boneNames: string[];
@@ -24,6 +25,7 @@ export interface CharacterGlbConfig {
   positionOffset?: [number, number, number];
   localCenterOffset?: [number, number, number]; // Applied before rotation & scale to center hips at X=0, Z=0
   autoGround?: boolean; // Shifts model inside pivot so rest min.y sits flush at y = 0
+  requiredGlb?: boolean; // True when hero must never degrade into a primitive sphere/capsule silhouette
   suppressFallbackWeapon?: boolean; // Never attach primitive fallback weapon when weapon is baked into mesh
   gadaRigidRepair?: boolean; // Non-destructive runtime re-weight of verified Bhima Gada vertices to mixamorig:RightHand
   chunkedRangeFetch?: boolean; // Fetch via 8 MiB HTTP Range chunks to avoid 32 MiB proxy response limits
@@ -38,11 +40,14 @@ export interface CharacterGlbConfig {
     walk?: string;
     run?: string;
     intro?: string;
+    bow_aim?: string;
     attack_basic?: string;
     attack_super?: string;
     superpower_1?: string;
     superpower_2?: string;
+    superpower_3?: string;
     jump?: string;
+    landing?: string;
     defend?: string;
     hit?: string;
     victory?: string;
@@ -55,11 +60,14 @@ const DEFAULT_CLIP_MAPPING: CharacterGlbConfig['clipMapping'] = {
   walk: 'walk',
   run: 'run',
   intro: 'intro',
+  bow_aim: 'bow_aim',
   attack_basic: 'attack_basic',
   attack_super: 'attack_super',
   superpower_1: 'superpower_1',
   superpower_2: 'superpower_2',
+  superpower_3: 'superpower_3',
   jump: 'jump',
+  landing: 'landing',
   defend: 'defend',
   hit: 'hit',
   victory: 'victory',
@@ -72,7 +80,9 @@ export const ONE_SHOT_ANIM_STATES = new Set([
   'attack_super',
   'superpower_1',
   'superpower_2',
+  'superpower_3',
   'jump',
+  'landing',
   'hit',
   'defeat',
 ]);
@@ -125,6 +135,10 @@ export const CHARACTER_GLB_MANIFEST: Record<string, CharacterGlbConfig> = {
     glbPath: '/assets/models/heroes/shri-ram.glb',
     scaleFactor: 1.0,
     rotationY: 0,
+    autoGround: true,
+    requiredGlb: true,
+    suppressFallbackWeapon: true, // Kodanda_Bow & Kodanda_Arrow are baked in shri-ram.glb
+    chunkedRangeFetch: false, // 5.82 MiB mobile-optimized GLB loads cleanly in a single binary fetch
     secondaryBones: ['Hair', 'Uttariya', 'Dhoti'],
     weaponSockets: {
       leftHand: {
@@ -136,7 +150,7 @@ export const CHARACTER_GLB_MANIFEST: Record<string, CharacterGlbConfig> = {
       },
       back: {
         boneNames: BACK_SOCKET_BONES,
-        localPos: [0.16, 0.12, -0.18],
+        localPos: [-0.15, 0.14, -0.14],
         localRot: [0, 0, -0.35],
         scale: 1.0,
         kind: 'quiver',
@@ -240,6 +254,7 @@ export const CHARACTER_GLB_MANIFEST: Record<string, CharacterGlbConfig> = {
     rotationY: (55 * Math.PI) / 180, // Corrects raw -54.4° rest / -52.9° run / -59.8° walk yaw toward +Z
     localCenterOffset: [-0.185, 0, 0.02], // Centers mixamorig:Hips (0.178..0.21, y, -0.02) over target ring
     autoGround: true,
+    requiredGlb: true,
     suppressFallbackWeapon: true, // Gada is baked inside output_unwrapped; never add duplicate primitive mace
     gadaRigidRepair: true, // Non-destructive runtime rigid re-weight to mixamorig:RightHand
     chunkedRangeFetch: true, // Original bhima.glb is 32.82 MiB (> 32 MiB HTTP/1.1 proxy cap)
@@ -359,9 +374,36 @@ export interface CachedGlbEntry {
   textureMaxDim?: number;
 }
 
+export interface GlbLoadFailure {
+  stage: string;
+  detail: string;
+  missing: boolean;
+  failedAtMs: number;
+}
+
 const glbCache = new Map<string, CachedGlbEntry>();
 const glbLoadPromises = new Map<string, Promise<CachedGlbEntry | null>>();
-const glbMissingCache = new Set<string>();
+const glbFailureCache = new Map<string, GlbLoadFailure>();
+
+export function isRequiredGlbHero(heroId: string): boolean {
+  return Boolean(CHARACTER_GLB_MANIFEST[heroId]?.requiredGlb);
+}
+
+export function isGlbCached(heroId: string): boolean {
+  return glbCache.has(heroId);
+}
+
+export function getGlbFailure(heroId: string): GlbLoadFailure | null {
+  return glbFailureCache.get(heroId) ?? null;
+}
+
+export function clearGlbFailureCache(heroId?: string): void {
+  if (heroId) {
+    glbFailureCache.delete(heroId);
+  } else {
+    glbFailureCache.clear();
+  }
+}
 
 let sharedGlbfLoader: GLTFLoader | null = null;
 let sharedDracoLoader: DRACOLoader | null = null;
@@ -703,47 +745,66 @@ function isHtmlContentType(contentType: string): boolean {
   return contentType.toLowerCase().includes('text/html');
 }
 
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit = {},
+  attempts = 3,
+): Promise<Response> {
+  let lastError: unknown;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      const res = await fetch(url, init);
+      const transient = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+      if (!transient || i === attempts - 1) {
+        return res;
+      }
+    } catch (err) {
+      lastError = err;
+      if (i === attempts - 1) throw err;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150 * (i + 1)));
+  }
+  throw lastError instanceof Error ? lastError : new Error('Network fetch failed.');
+}
+
 async function fetchGlbViaApiChunks(
   heroId: string,
+  bypassCache = false,
 ): Promise<
   | {ok: true; buffer: ArrayBuffer}
   | {ok: false; fallbackToRange: boolean; missing?: boolean; stage: string; detail: string}
 > {
   const endpoint = `/api/assets/glb-chunk/${encodeURIComponent(heroId)}`;
+  const reqInit: RequestInit = bypassCache ? {cache: 'no-store'} : {};
   const firstEnd = GLB_RANGE_CHUNK_BYTES - 1;
-  const firstRes = await fetch(`${endpoint}?start=0&end=${firstEnd}`);
+  const firstRes = await fetchWithRetry(`${endpoint}?start=0&end=${firstEnd}`, reqInit);
   if (firstRes.status === 404) {
+    let bodyError = 'HTTP 404';
+    let confirmedServerMissing = false;
     const firstType = firstRes.headers.get('content-type') || '';
     if (firstType.toLowerCase().includes('application/json')) {
-      let bodyError = '';
       try {
         const json = (await firstRes.json()) as {error?: unknown};
-        if (typeof json?.error === 'string') bodyError = json.error;
+        if (typeof json?.error === 'string' && json.error.trim()) {
+          bodyError = json.error.trim();
+          confirmedServerMissing = bodyError.toLowerCase().includes('not present on server');
+        }
       } catch {
-        // Ignore invalid JSON body and fall back to generic handling.
-      }
-      if (bodyError) {
-        return {
-          ok: false,
-          fallbackToRange: false,
-          missing: true,
-          stage: 'missing',
-          detail: bodyError,
-        };
+        // Ignore invalid JSON body
       }
     }
     return {
       ok: false,
-      fallbackToRange: true,
+      fallbackToRange: !confirmedServerMissing,
       missing: true,
       stage: 'fetch (api chunk 0)',
-      detail: 'HTTP 404',
+      detail: bodyError,
     };
   }
   if (!firstRes.ok) {
     return {
       ok: false,
-      fallbackToRange: false,
+      fallbackToRange: true,
       stage: 'fetch (api chunk 0)',
       detail: `HTTP ${firstRes.status} ${firstRes.statusText}`.trim(),
     };
@@ -798,7 +859,7 @@ async function fetchGlbViaApiChunks(
       const {start, end} = pendingRanges[idx];
       const expectedLen = end - start + 1;
 
-      const chunkRes = await fetch(`${endpoint}?start=${start}&end=${end}`);
+      const chunkRes = await fetchWithRetry(`${endpoint}?start=${start}&end=${end}`, reqInit);
       if (!chunkRes.ok) {
         failureBox.current = {
           stage: `fetch (api chunk ${start}-${end})`,
@@ -845,12 +906,17 @@ async function fetchGlbViaApiChunks(
 
 async function fetchGlbViaRanges(
   url: string,
+  bypassCache = false,
 ): Promise<
   | {ok: true; buffer: ArrayBuffer}
   | {ok: false; missing?: boolean; stage: string; detail: string}
 > {
   const firstEnd = GLB_RANGE_CHUNK_BYTES - 1;
-  const firstRes = await fetch(url, {headers: {Range: `bytes=0-${firstEnd}`}});
+  const reqBase: RequestInit = bypassCache ? {cache: 'no-store'} : {};
+  const firstRes = await fetchWithRetry(url, {
+    ...reqBase,
+    headers: {Range: `bytes=0-${firstEnd}`},
+  });
   if (!firstRes.ok) {
     return {
       ok: false,
@@ -910,7 +976,10 @@ async function fetchGlbViaRanges(
       const {start, end} = pendingRanges[idx];
       const expectedLen = end - start + 1;
 
-      const chunkRes = await fetch(url, {headers: {Range: `bytes=${start}-${end}`}});
+      const chunkRes = await fetchWithRetry(url, {
+        ...reqBase,
+        headers: {Range: `bytes=${start}-${end}`},
+      });
       if (!chunkRes.ok || chunkRes.status !== 206) {
         failureBox.current = {
           stage: `fetch (range ${start}-${end})`,
@@ -950,42 +1019,67 @@ async function fetchGlbViaRanges(
   return {ok: true, buffer: combined.buffer};
 }
 
-export async function preloadCharacterGlb(heroId: string): Promise<CachedGlbEntry | null> {
+export async function preloadCharacterGlb(
+  heroId: string,
+  options: {forceRetry?: boolean} = {},
+): Promise<CachedGlbEntry | null> {
   const cfg = CHARACTER_GLB_MANIFEST[heroId];
   if (!cfg) return null;
 
   if (glbCache.has(heroId)) {
+    glbFailureCache.delete(heroId);
     return glbCache.get(heroId)!;
   }
-  if (glbMissingCache.has(heroId)) {
-    return null;
+
+  if (options.forceRetry) {
+    glbFailureCache.delete(heroId);
+    glbLoadPromises.delete(heroId);
+  } else {
+    // Short-circuit repeated missing-asset (404/HTML) probes within the session so remounts
+    // don't spam 404 requests; clicking Retry (forceRetry: true) always re-attempts cleanly.
+    const priorFailure = glbFailureCache.get(heroId);
+    if (priorFailure && priorFailure.missing) {
+      return null;
+    }
   }
+
   if (glbLoadPromises.has(heroId)) {
     return glbLoadPromises.get(heroId)!;
   }
 
+  const bypassCache = Boolean(options.forceRetry);
   const promise = new Promise<CachedGlbEntry | null>((resolve) => {
-    const failMissing = (detail: unknown) => {
-      glbMissingCache.add(heroId);
-      console.warn(
-        `[GlbLoader] GLB asset unavailable for hero "${heroId}" (${cfg.glbPath}); using procedural 3D rig.`,
-        detail,
-      );
-      glbLoadPromises.delete(heroId);
-      resolve(null);
-    };
-
-    const fail = (stage: string, detail: unknown) => {
-      console.error(
-        `[GlbLoader] Failed to ${stage} GLB for hero "${heroId}" (${cfg.glbPath}):`,
-        detail,
-      );
+    const recordFailure = (stage: string, detail: unknown, missing = false) => {
+      const msg = detail instanceof Error ? detail.message : String(detail);
+      glbFailureCache.set(heroId, {
+        stage,
+        detail: msg,
+        missing,
+        failedAtMs: Date.now(),
+      });
+      const prefix = `[GlbLoader] Failed to ${stage} GLB for hero "${heroId}" (${cfg.glbPath})`;
+      if (!missing) {
+        console.error(`${prefix}:`, detail);
+      } else if (cfg.requiredGlb) {
+        console.warn(`${prefix}: asset file is missing on server (restore ${cfg.glbPath} and retry).`, detail);
+      } else {
+        console.warn(`${prefix}; using procedural 3D rig.`, detail);
+      }
       glbLoadPromises.delete(heroId);
       resolve(null);
     };
 
     const handleParsedGltf = (gltf: {scene: THREE.Group; animations?: THREE.AnimationClip[]}) => {
       try {
+        let meshCount = 0;
+        gltf.scene.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh) meshCount += 1;
+        });
+        if (meshCount === 0) {
+          recordFailure('validate meshes', 'Parsed GLB scene contains zero renderable meshes.');
+          return;
+        }
+
         const {maxDim, anisotropy} = getMobileTextureBudget();
         downscaleGlbTextures(gltf.scene, maxDim, anisotropy);
 
@@ -1009,11 +1103,12 @@ export async function preloadCharacterGlb(heroId: string): Promise<CachedGlbEntr
           gadaRepair,
           textureMaxDim: maxDim,
         };
+        glbFailureCache.delete(heroId);
         glbCache.set(heroId, entry);
         glbLoadPromises.delete(heroId);
         resolve(entry);
       } catch (err) {
-        fail('post-process', err);
+        recordFailure('post-process', err);
       }
     };
 
@@ -1025,70 +1120,60 @@ export async function preloadCharacterGlb(heroId: string): Promise<CachedGlbEntr
             cfg.glbPath,
             handleParsedGltf,
             undefined,
-            (err) => fail('load/parse', err),
+            (err) => recordFailure('load/parse', err),
           );
           return;
         }
 
         let buffer: ArrayBuffer;
         if (cfg.chunkedRangeFetch) {
-          const apiChunked = await fetchGlbViaApiChunks(heroId);
+          const apiChunked = await fetchGlbViaApiChunks(heroId, bypassCache);
           if (apiChunked.ok) {
             buffer = apiChunked.buffer;
           } else if (apiChunked.fallbackToRange) {
-            const ranged = await fetchGlbViaRanges(cfg.glbPath);
+            const ranged = await fetchGlbViaRanges(cfg.glbPath, bypassCache);
             if (!ranged.ok) {
-              if (ranged.missing) {
-                failMissing(ranged.detail);
-              } else {
-                fail(ranged.stage, ranged.detail);
-              }
+              recordFailure(ranged.stage, ranged.detail, Boolean(ranged.missing));
               return;
             }
             buffer = ranged.buffer;
           } else {
-            if (apiChunked.missing) {
-              failMissing(apiChunked.detail);
-            } else {
-              fail(apiChunked.stage, apiChunked.detail);
-            }
+            recordFailure(apiChunked.stage, apiChunked.detail, Boolean(apiChunked.missing));
             return;
           }
         } else {
-          const response = await fetch(cfg.glbPath);
+          const reqUrl = bypassCache
+            ? `${cfg.glbPath}${cfg.glbPath.includes('?') ? '&' : '?'}retry=${Date.now()}`
+            : cfg.glbPath;
+          const response = await fetchWithRetry(reqUrl, bypassCache ? {cache: 'no-store'} : {});
           if (response.status === 500 || response.status === 413) {
-            const apiChunked = await fetchGlbViaApiChunks(heroId);
+            const apiChunked = await fetchGlbViaApiChunks(heroId, bypassCache);
             if (apiChunked.ok) {
               buffer = apiChunked.buffer;
-            } else if (!apiChunked.fallbackToRange && apiChunked.missing) {
-              failMissing(apiChunked.detail);
-              return;
             } else {
-              const ranged = await fetchGlbViaRanges(cfg.glbPath);
+              const ranged = await fetchGlbViaRanges(cfg.glbPath, bypassCache);
               if (!ranged.ok) {
-                if (ranged.missing) {
-                  failMissing(ranged.detail);
-                } else {
-                  fail(ranged.stage, ranged.detail);
-                }
+                recordFailure(ranged.stage, ranged.detail, Boolean(ranged.missing));
                 return;
               }
               buffer = ranged.buffer;
             }
           } else {
             if (response.status === 404) {
-              failMissing(`HTTP ${response.status} ${response.statusText}`.trim());
+              recordFailure('fetch', `HTTP ${response.status} ${response.statusText}`.trim(), true);
               return;
             }
             if (!response.ok) {
-              fail('fetch', `HTTP ${response.status} ${response.statusText}`.trim());
+              recordFailure('fetch', `HTTP ${response.status} ${response.statusText}`.trim());
               return;
             }
 
             const contentType = response.headers.get('content-type') || '';
             if (isHtmlContentType(contentType)) {
-              failMissing(
+              recordFailure(
+                'validate content-type',
                 `Received "${contentType}" instead of binary GLB (asset missing or intercepted by SPA fallback).`,
+                true,
               );
               return;
             }
@@ -1098,7 +1183,7 @@ export async function preloadCharacterGlb(heroId: string): Promise<CachedGlbEntr
         }
 
         if (buffer.byteLength < 12) {
-          fail('validate', `GLB buffer too short (${buffer.byteLength} bytes).`);
+          recordFailure('validate header', `GLB buffer too short (${buffer.byteLength} bytes).`);
           return;
         }
 
@@ -1109,19 +1194,19 @@ export async function preloadCharacterGlb(heroId: string): Promise<CachedGlbEntr
 
         // 0x46546C67 === "glTF" in little-endian ASCII
         if (magic !== 0x46546c67) {
-          fail(
-            'validate',
+          recordFailure(
+            'validate header',
             `Invalid GLB magic header (0x${magic.toString(16)}; expected 0x46546c67 "glTF").`,
           );
           return;
         }
         if (version !== 2) {
-          fail('validate', `Unsupported GLB version ${version} (expected 2).`);
+          recordFailure('validate version', `Unsupported GLB version ${version} (expected 2).`);
           return;
         }
         if (declaredLength > buffer.byteLength) {
-          fail(
-            'validate',
+          recordFailure(
+            'validate length',
             `Truncated GLB payload (${buffer.byteLength} bytes received, header declares ${declaredLength}).`,
           );
           return;
@@ -1130,15 +1215,19 @@ export async function preloadCharacterGlb(heroId: string): Promise<CachedGlbEntr
         const lastSlash = cfg.glbPath.lastIndexOf('/');
         const basePath = lastSlash >= 0 ? cfg.glbPath.slice(0, lastSlash + 1) : '';
         const loader = getGlbLoader();
-        loader.parse(buffer, basePath, handleParsedGltf, (err) => fail('parse', err));
+        loader.parse(buffer, basePath, handleParsedGltf, (err) => recordFailure('parse', err));
       } catch (err) {
-        fail('load', err);
+        recordFailure('load', err);
       }
     })();
   });
 
   glbLoadPromises.set(heroId, promise);
   return promise;
+}
+
+export async function retryCharacterGlb(heroId: string): Promise<CachedGlbEntry | null> {
+  return preloadCharacterGlb(heroId, {forceRetry: true});
 }
 
 export function findBoneOrNode(root: THREE.Object3D, candidateNames: string[]): THREE.Object3D | null {
@@ -1214,6 +1303,7 @@ export function instantiateClonedGlbCharacter(
       }
     }
   });
+  enhanceGlbCharacterMaterials(clonedScene, cfg.heroId);
 
   // Measure unscaled local bounds so feet sit flush at y=0 before rotating/scaling
   clonedScene.updateMatrixWorld(true);

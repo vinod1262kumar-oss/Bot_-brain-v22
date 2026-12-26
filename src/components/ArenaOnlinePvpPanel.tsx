@@ -127,12 +127,26 @@ export function ArenaOnlinePvpPanel({
   const [submittingAnswer, setSubmittingAnswer] = useState(false);
   const [windupActive, setWindupActive] = useState(false);
   const [recoveryActive, setRecoveryActive] = useState(false);
+  const [resultOverlayVisible, setResultOverlayVisible] = useState(false);
+  const [resultCardCollapsed, setResultCardCollapsed] = useState(false);
   const [outcomeBanner, setOutcomeBanner] = useState<ArenaChallengeOutcome | null>(null);
+  const [pendingPvpAttack, setPendingPvpAttack] = useState<{
+    pendingAttackId: string;
+    slotId: string;
+    abilityName: string;
+    damage: number;
+    isSuperpower: boolean;
+    subject: string;
+    difficulty: string;
+  } | null>(null);
   const [clockMs, setClockMs] = useState(() => Date.now());
   const [syncedAtMs, setSyncedAtMs] = useState(() => Date.now());
 
   const attackLockRef = useRef(false);
   const answerLockRef = useRef(false);
+  const pvpPendingAttackRef = useRef<{pendingAttackId: string; slotId: string} | null>(null);
+  const pvpRequestTimeoutRef = useRef<number | null>(null);
+  const pvpAnswerTimeoutRef = useRef<number | null>(null);
   const recoveryTimerRef = useRef<number | null>(null);
   const recoveryUntilMsRef = useRef<number>(0);
 
@@ -156,8 +170,18 @@ export function ArenaOnlinePvpPanel({
   const clearPvpCombatLocks = useCallback(() => {
     attackLockRef.current = false;
     answerLockRef.current = false;
+    pvpPendingAttackRef.current = null;
+    setPendingPvpAttack(null);
     setSubmittingAnswer(false);
     setWindupActive(false);
+    if (pvpRequestTimeoutRef.current !== null) {
+      window.clearTimeout(pvpRequestTimeoutRef.current);
+      pvpRequestTimeoutRef.current = null;
+    }
+    if (pvpAnswerTimeoutRef.current !== null) {
+      window.clearTimeout(pvpAnswerTimeoutRef.current);
+      pvpAnswerTimeoutRef.current = null;
+    }
     if (recoveryTimerRef.current !== null) {
       window.clearTimeout(recoveryTimerRef.current);
       recoveryTimerRef.current = null;
@@ -168,7 +192,7 @@ export function ArenaOnlinePvpPanel({
 
   const pvpCombatPhase = deriveArenaCombatPhase({
     matchStatus: pvpMatch?.status,
-    pendingQuestion: Boolean(pvpMatch?.pendingChallenge),
+    pendingQuestion: Boolean(pvpMatch?.pendingChallenge || pendingPvpAttack),
     windupActive,
     resolvingActive: submittingAnswer,
     recoveryActive,
@@ -185,6 +209,7 @@ export function ArenaOnlinePvpPanel({
       pvpMatch.status !== 'active' ||
       pvpMatch.pausedByQuestion ||
       Boolean(pvpMatch.pendingChallenge) ||
+      Boolean(pendingPvpAttack) ||
       Boolean(outcomeBanner);
     if (!shouldRelease) return;
     joystickPointerIdRef.current = null;
@@ -197,7 +222,24 @@ export function ArenaOnlinePvpPanel({
     if (!pvpMatch || pvpMatch.status !== 'active') {
       clearPvpCombatLocks();
     }
-  }, [pvpMatch, outcomeBanner, clearPvpCombatLocks]);
+  }, [pvpMatch, pendingPvpAttack, outcomeBanner, clearPvpCombatLocks]);
+
+  useEffect(() => {
+    if (!pvpMatch || pvpMatch.status !== 'finished') {
+      setResultOverlayVisible(false);
+      setResultCardCollapsed(false);
+      return;
+    }
+    const lastStrike = [...(pvpMatch.combatLog ?? [])]
+      .reverse()
+      .find((entry) => entry.tier === 'epic' || entry.tier === 'ultimate' || entry.tier === 'rare');
+    const endedOnSuperpower =
+      lastStrike?.tier === 'epic' || lastStrike?.tier === 'ultimate' || lastStrike?.tier === 'rare';
+    const timer = window.setTimeout(() => {
+      setResultOverlayVisible(true);
+    }, endedOnSuperpower ? 2150 : 1350);
+    return () => window.clearTimeout(timer);
+  }, [pvpMatch?.matchId, pvpMatch?.status, pvpMatch?.combatLog]);
 
   const loadPvpStats = useCallback(async () => {
     setLoadingStats(true);
@@ -305,7 +347,13 @@ export function ArenaOnlinePvpPanel({
         }
         if (m.pendingChallenge || m.status !== 'active') {
           attackLockRef.current = false;
+          pvpPendingAttackRef.current = null;
+          setPendingPvpAttack(null);
           setWindupActive(false);
+          if (pvpRequestTimeoutRef.current !== null) {
+            window.clearTimeout(pvpRequestTimeoutRef.current);
+            pvpRequestTimeoutRef.current = null;
+          }
         }
         if (m.status === 'finished') {
           clearPvpCombatLocks();
@@ -315,19 +363,65 @@ export function ArenaOnlinePvpPanel({
         const out = msg.outcome as ArenaChallengeOutcome | undefined;
         attackLockRef.current = false;
         answerLockRef.current = false;
+        pvpPendingAttackRef.current = null;
+        setPendingPvpAttack(null);
         setSubmittingAnswer(false);
         setWindupActive(false);
+        if (pvpAnswerTimeoutRef.current !== null) {
+          window.clearTimeout(pvpAnswerTimeoutRef.current);
+          pvpAnswerTimeoutRef.current = null;
+        }
         if (!out) return;
         setSelectedOptionIdx(null);
+        setWsError(null);
         if (out.isCorrect) {
           setOutcomeBanner(null);
+          const curMatch = pvpMatchRef.current;
+          const myHeroId = curMatch?.you.heroId || 'bhima';
+          const outSlot = curMatch?.abilities.find((s) => s.slotId === out.slotId);
+          const isRam = myHeroId === 'shri-ram';
+          const tier = outSlot?.tier ?? 'basic';
+          const strikeAnim = isRam
+            ? tier === 'basic'
+              ? 'attack_basic'
+              : tier === 'advanced'
+                ? 'attack_super'
+                : tier === 'rare'
+                  ? 'superpower_1'
+                  : tier === 'epic'
+                    ? 'superpower_2'
+                    : 'superpower_3'
+            : myHeroId === 'bhima'
+              ? tier === 'basic'
+                ? 'attack_basic'
+                : tier === 'epic'
+                  ? 'superpower_1'
+                  : tier === 'ultimate'
+                    ? 'superpower_2'
+                    : 'attack_super'
+              : outSlot?.isSuperpower || tier === 'rare'
+                ? 'attack_super'
+                : 'attack_basic';
+          viewportRef.current?.triggerPlayerAnim(
+            strikeAnim,
+            outSlot?.vfxKind,
+            isRam
+              ? '#A855F7'
+              : myHeroId === 'bhima' || outSlot?.isSuperpower
+                ? '#D97706'
+                : '#38BDF8',
+            true,
+          );
           if (out.hit && (out.damageDealt ?? 0) > 0) {
-            viewportRef.current?.triggerOpponentAnim('hit');
-            viewportRef.current?.showDamagePopup(
-              'opponent',
-              `-${out.damageDealt} HP`,
-              (out.damageDealt ?? 0) >= 50 ? 'super' : 'damage',
-            );
+            const dmg = out.damageDealt!;
+            window.setTimeout(() => {
+              viewportRef.current?.triggerOpponentAnim('hit');
+              viewportRef.current?.showDamagePopup(
+                'opponent',
+                `-${dmg} HP`,
+                dmg >= 50 ? 'super' : 'damage',
+              );
+            }, 280);
           } else {
             viewportRef.current?.showDamagePopup('opponent', 'Out of Range', 'miss');
           }
@@ -344,10 +438,39 @@ export function ArenaOnlinePvpPanel({
         if (cancelled) {
           viewportRef.current?.showDamagePopup('opponent', 'CANCELLED', 'cancel');
         } else if (hit && dmg > 0) {
+          const oppHeroId = pvpMatchRef.current?.opponent.heroId;
+          const oppAnim =
+            oppHeroId === 'shri-ram'
+              ? tier === 'basic'
+                ? 'attack_basic'
+                : tier === 'advanced'
+                  ? 'attack_super'
+                  : tier === 'rare'
+                    ? 'superpower_1'
+                    : tier === 'epic'
+                      ? 'superpower_2'
+                      : 'superpower_3'
+              : oppHeroId === 'bhima'
+                ? tier === 'basic'
+                  ? 'attack_basic'
+                  : tier === 'epic'
+                    ? 'superpower_1'
+                    : tier === 'ultimate'
+                      ? 'superpower_2'
+                      : 'attack_super'
+                : tier === 'basic'
+                  ? 'attack_basic'
+                  : tier === 'epic' || tier === 'ultimate'
+                    ? 'superpower_1'
+                    : 'attack_super';
           viewportRef.current?.triggerOpponentAnim(
-            tier === 'basic' ? 'attack_basic' : tier === 'epic' || tier === 'ultimate' ? 'superpower_1' : 'attack_super',
-            'slash',
-            '#EF4444',
+            oppAnim,
+            oppHeroId === 'shri-ram' ? 'arrow' : 'slash',
+            oppHeroId === 'shri-ram'
+              ? '#A855F7'
+              : oppHeroId === 'bhima'
+                ? '#D97706'
+                : '#EF4444',
           );
           viewportRef.current?.triggerPlayerAnim('hit');
           viewportRef.current?.triggerScreenShake(dmg >= 50 ? 0.32 : 0.2);
@@ -356,8 +479,18 @@ export function ArenaOnlinePvpPanel({
       } else if (type === 'error' && typeof msg.message === 'string') {
         attackLockRef.current = false;
         answerLockRef.current = false;
+        pvpPendingAttackRef.current = null;
+        setPendingPvpAttack(null);
         setSubmittingAnswer(false);
         setWindupActive(false);
+        if (pvpRequestTimeoutRef.current !== null) {
+          window.clearTimeout(pvpRequestTimeoutRef.current);
+          pvpRequestTimeoutRef.current = null;
+        }
+        if (pvpAnswerTimeoutRef.current !== null) {
+          window.clearTimeout(pvpAnswerTimeoutRef.current);
+          pvpAnswerTimeoutRef.current = null;
+        }
         setWsError(msg.message);
       }
     };
@@ -461,13 +594,17 @@ export function ArenaOnlinePvpPanel({
     event?: React.MouseEvent<HTMLButtonElement>,
   ) => {
     event?.stopPropagation();
-    if (attackLockRef.current || answerLockRef.current) return;
+    if (attackLockRef.current || answerLockRef.current || pvpPendingAttackRef.current) return;
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      setWsError('Reconnecting to multiplayer server — please wait a second and try again.');
+      return;
+    }
     const dynCd = Math.max(0, slot.cooldownRemainingMs - Math.max(0, clockMs - syncedAtMs));
     const gate = evaluateCombatActionGate({
       phase: pvpCombatPhase,
       matchActive: Boolean(pvpMatch && pvpMatch.status === 'active'),
       paused: Boolean(pvpMatch?.pausedByQuestion),
-      hasPendingQuestion: Boolean(pvpMatch?.pendingChallenge),
+      hasPendingQuestion: Boolean(pvpMatch?.pendingChallenge || pendingPvpAttack),
       hasOutcomeBanner: Boolean(outcomeBanner),
       slotId: slot.slotId,
       cooldownRemainingMs: dynCd,
@@ -489,43 +626,63 @@ export function ArenaOnlinePvpPanel({
       return;
     }
     if (!isCombatActionToken(gate.token)) return;
+    const pendingAttackId = `pvpatk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
     attackLockRef.current = true;
-    setWindupActive(true);
+    pvpPendingAttackRef.current = {pendingAttackId, slotId: slot.slotId};
     setSelectedOptionIdx(null);
     setWsError(null);
-    const anim =
-      pvpMatch!.you.heroId === 'bhima'
-        ? slot.tier === 'basic'
-          ? 'attack_basic'
-          : slot.tier === 'epic'
-            ? 'superpower_1'
-            : slot.tier === 'ultimate'
-              ? 'superpower_2'
-              : 'attack_super'
-        : slot.isSuperpower || slot.tier === 'rare'
-          ? 'attack_super'
-          : 'attack_basic';
-    viewportRef.current?.triggerPlayerAnim(anim, undefined, slot.isSuperpower ? '#D97706' : '#38BDF8', true);
-    sendWs({type: 'attack_request', slotId: gate.token.slotId});
-    // Safety release in case server drops packet without emitting error/match_state
-    window.setTimeout(() => {
+    // Open Question interface IMMEDIATELY before any attack animation or server wait
+    setPendingPvpAttack({
+      pendingAttackId,
+      slotId: slot.slotId,
+      abilityName: slot.name,
+      damage: slot.damage,
+      isSuperpower: Boolean(slot.isSuperpower),
+      subject: pvpMatch!.subject,
+      difficulty: pvpMatch!.questionDifficulty,
+    });
+    sendWs({type: 'attack_request', slotId: gate.token.slotId, pendingAttackId});
+    if (pvpRequestTimeoutRef.current !== null) {
+      window.clearTimeout(pvpRequestTimeoutRef.current);
+    }
+    pvpRequestTimeoutRef.current = window.setTimeout(() => {
+      pvpRequestTimeoutRef.current = null;
       if (attackLockRef.current && !pvpMatchRef.current?.pendingChallenge) {
         attackLockRef.current = false;
-        setWindupActive(false);
+        pvpPendingAttackRef.current = null;
+        setPendingPvpAttack(null);
+        setWsError('Question preparation timed out — please tap your attack again.');
       }
-    }, 5000);
+    }, 6500);
   };
 
   const handleSubmitAnswer = (event?: React.MouseEvent<HTMLButtonElement>) => {
     event?.stopPropagation();
     if (!pvpMatch?.pendingChallenge || selectedOptionIdx === null || answerLockRef.current) return;
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      setWsError('Connection lost — wait a moment for reconnect and tap Submit & Strike again.');
+      return;
+    }
     answerLockRef.current = true;
     setSubmittingAnswer(true);
+    setWsError(null);
     sendWs({
       type: 'answer_submit',
       challengeId: pvpMatch.pendingChallenge.challengeId,
+      pendingAttackId: pvpMatch.pendingChallenge.pendingAttackId,
       selectedIndex: selectedOptionIdx,
     });
+    if (pvpAnswerTimeoutRef.current !== null) {
+      window.clearTimeout(pvpAnswerTimeoutRef.current);
+    }
+    pvpAnswerTimeoutRef.current = window.setTimeout(() => {
+      pvpAnswerTimeoutRef.current = null;
+      if (answerLockRef.current) {
+        answerLockRef.current = false;
+        setSubmittingAnswer(false);
+        setWsError('Validation timed out — please tap Submit & Strike again.');
+      }
+    }, 6500);
   };
 
   const updateJoystickFromPointer = (clientX: number, clientY: number) => {
@@ -1029,10 +1186,58 @@ export function ArenaOnlinePvpPanel({
           ) : null}
 
           {/* Question Modal */}
-          {pvpMatch.pendingChallenge || outcomeBanner ? (
+          {pvpMatch.pendingChallenge || pendingPvpAttack || outcomeBanner ? (
             <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-[#040915]/92 p-3">
               <div className="my-auto max-h-full w-full max-w-lg overflow-y-auto rounded-2xl border-2 border-amber-400 bg-[#0B152C] p-4 shadow-2xl">
-                {pvpMatch.pendingChallenge ? (
+                {wsError ? (
+                  <div
+                    role="alert"
+                    className="mb-3 rounded-xl border border-rose-500/60 bg-rose-950/90 px-3 py-2 text-xs font-semibold text-rose-100"
+                  >
+                    {wsError}
+                  </div>
+                ) : null}
+                {pendingPvpAttack && !pvpMatch.pendingChallenge ? (
+                  <>
+                    <div className="flex items-center justify-between gap-2 text-xs font-black text-amber-300">
+                      <span>
+                        {pendingPvpAttack.abilityName} (
+                        {pendingPvpAttack.isSuperpower ? '50 HP SUPER' : `${pendingPvpAttack.damage} HP`})
+                      </span>
+                      <span className="text-sky-300">
+                        {pendingPvpAttack.subject} · {pendingPvpAttack.difficulty}
+                      </span>
+                    </div>
+                    <div className="mt-4 flex flex-col items-center justify-center rounded-xl border border-slate-700/80 bg-[#081023] px-4 py-7 text-center">
+                      <div
+                        className="h-7 w-7 animate-spin rounded-full border-3 border-amber-400 border-t-transparent"
+                        aria-hidden="true"
+                      />
+                      <p className="mt-3 text-sm font-bold text-slate-100">
+                        Loading your {pendingPvpAttack.subject} question...
+                      </p>
+                      <p className="mt-1 text-[11px] text-slate-400">
+                        Answer correctly to unleash {pendingPvpAttack.abilityName}.
+                      </p>
+                    </div>
+                    <div className="mt-4 flex justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          clearPvpCombatLocks();
+                          sendWs({type: 'dismiss_question'});
+                        }}
+                        className="cursor-pointer rounded-xl border border-slate-600 bg-[#122146] px-3 py-2 text-xs font-bold text-slate-300"
+                      >
+                        Cancel Attack
+                      </button>
+                      <span className="self-center text-[11px] font-semibold text-amber-200/80">
+                        Awaiting question…
+                      </span>
+                    </div>
+                  </>
+                ) : pvpMatch.pendingChallenge ? (
                   <>
                     <div className="flex items-center justify-between gap-2 text-xs font-black text-amber-300">
                       <span>{pvpMatch.pendingChallenge.abilityName}</span>
@@ -1048,7 +1253,11 @@ export function ArenaOnlinePvpPanel({
                         <button
                           key={`${idx}-${opt}`}
                           type="button"
-                          onClick={() => setSelectedOptionIdx(idx)}
+                          disabled={submittingAnswer}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedOptionIdx(idx);
+                          }}
                           className={cn(
                             'flex w-full cursor-pointer items-center gap-2 rounded-xl border px-3 py-2 text-left text-xs font-semibold',
                             selectedOptionIdx === idx
@@ -1064,13 +1273,14 @@ export function ArenaOnlinePvpPanel({
                     <div className="mt-4 flex justify-between gap-2">
                       <button
                         type="button"
+                        disabled={submittingAnswer}
                         onClick={(e) => {
                           e.stopPropagation();
                           setSelectedOptionIdx(null);
                           clearPvpCombatLocks();
                           sendWs({type: 'dismiss_question'});
                         }}
-                        className="cursor-pointer rounded-xl border border-slate-600 bg-[#122146] px-3 py-2 text-xs font-bold text-slate-300"
+                        className="cursor-pointer rounded-xl border border-slate-600 bg-[#122146] px-3 py-2 text-xs font-bold text-slate-300 disabled:opacity-50"
                       >
                         Cancel Attack
                       </button>
@@ -1120,37 +1330,60 @@ export function ArenaOnlinePvpPanel({
             </div>
           ) : null}
 
-          {/* Result Screen */}
-          {isFinished ? (
-            <div className="absolute inset-0 z-40 flex items-center justify-center bg-[#060D1E]/88 p-4">
-              <div className="w-full max-w-sm rounded-2xl border-2 border-amber-400 bg-[#0D1A37] p-6 text-center shadow-2xl">
-                <Trophy className="mx-auto h-10 w-10 text-amber-300" />
-                <h2 className="mt-2 text-2xl font-black uppercase text-amber-300">
-                  {isDraw ? 'Honorable Draw!' : youWon ? 'PvP Victory!' : 'PvP Defeat'}
-                </h2>
-                <p className="mt-1 text-xs text-slate-300">
-                  vs {pvpMatch.opponent.callsign} ({pvpMatch.winReason?.toUpperCase()})
-                </p>
-                <div className="mt-4 rounded-xl border border-slate-700 bg-[#081124] p-3 text-sm font-black tabular-nums">
-                  Rating Change:{' '}
-                  <span className={pvpMatch.yourRatingDelta >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
-                    {pvpMatch.yourRatingDelta >= 0 ? `+${pvpMatch.yourRatingDelta}` : pvpMatch.yourRatingDelta}
-                  </span>
-                </div>
+          {/* Docked Result Card (Keeps 3D Arena, Fallen Fighter & Defeat VFX Unobstructed) */}
+          {isFinished && resultOverlayVisible ? (
+            <div className="pointer-events-none absolute inset-x-0 bottom-2 z-40 flex justify-center px-3 sm:bottom-4">
+              {resultCardCollapsed ? (
                 <button
                   type="button"
-                  onClick={() => {
-                    setPvpMatch(null);
-                    setQueueState('idle');
-                    setOutcomeBanner(null);
-                    onExitFullscreen?.();
-                    void loadPvpStats();
-                  }}
-                  className="mt-5 w-full cursor-pointer rounded-xl bg-amber-500 py-2.5 text-xs font-black uppercase text-slate-950 hover:bg-amber-400"
+                  onClick={() => setResultCardCollapsed(false)}
+                  className="pointer-events-auto cursor-pointer rounded-full border-2 border-amber-400 bg-[#0D1A37]/95 px-4 py-2 text-xs font-black uppercase tracking-wider text-amber-300 shadow-2xl hover:bg-[#142752]"
                 >
-                  Return to Online Lobby
+                  Show PvP Result ({isDraw ? 'Draw' : youWon ? 'Victory' : 'Defeat'})
                 </button>
-              </div>
+              ) : (
+                <div className="pointer-events-auto w-full max-w-sm rounded-2xl border-2 border-amber-400 bg-[#0D1A37]/95 p-4 text-center shadow-2xl">
+                  <div className="flex items-center justify-between gap-2 text-left">
+                    <div className="flex items-center gap-2.5">
+                      <Trophy className="h-7 w-7 shrink-0 text-amber-300" />
+                      <div>
+                        <h2 className="text-lg font-black uppercase text-amber-300">
+                          {isDraw ? 'Honorable Draw!' : youWon ? 'PvP Victory!' : 'PvP Defeat'}
+                        </h2>
+                        <p className="text-[11px] text-slate-300">
+                          vs {pvpMatch.opponent.callsign} ({pvpMatch.winReason?.toUpperCase()})
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setResultCardCollapsed(true)}
+                      className="cursor-pointer rounded-lg border border-slate-600 bg-[#122146] px-2.5 py-1 text-[10px] font-bold uppercase text-slate-200 hover:border-amber-400"
+                    >
+                      View 3D
+                    </button>
+                  </div>
+                  <div className="mt-3 rounded-xl border border-slate-700 bg-[#081124] p-2.5 text-sm font-black tabular-nums">
+                    Rating Change:{' '}
+                    <span className={pvpMatch.yourRatingDelta >= 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                      {pvpMatch.yourRatingDelta >= 0 ? `+${pvpMatch.yourRatingDelta}` : pvpMatch.yourRatingDelta}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPvpMatch(null);
+                      setQueueState('idle');
+                      setOutcomeBanner(null);
+                      onExitFullscreen?.();
+                      void loadPvpStats();
+                    }}
+                    className="mt-3 w-full cursor-pointer rounded-xl bg-amber-500 py-2 text-xs font-black uppercase text-slate-950 hover:bg-amber-400"
+                  >
+                    Return to Online Lobby
+                  </button>
+                </div>
+              )}
             </div>
           ) : null}
         </div>

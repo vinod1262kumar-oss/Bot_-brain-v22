@@ -26,6 +26,17 @@ import {
   getPredeterminedRoyaleItem,
 } from './src/lib/phase3Catalog.ts';
 import {attachArenaMultiplayer, buildPvpStatsPayload} from './server/arenaMultiplayer.ts';
+import {
+  ArenaQuestionPreparationManager,
+  buildQuestionHistoryEntry,
+  hashNormalizedQuestion,
+  hashRawQuestionPrompt,
+  isQuestionDuplicateOrSimilar,
+  normalizeQuestionPrompt,
+  type ArenaQuestionHistoryItem,
+  type GenerateQuestionContext,
+  type GeneratedArenaQuestionBundle,
+} from './server/arenaQuestionBuffer.ts';
 import type {
   AchievementUnlockRecord,
   ArenaAbilityTier,
@@ -40,11 +51,104 @@ import type {
   RoyaleClaimHistoryRecord,
 } from './src/lib/types.ts';
 
+import {redactSensitiveText} from './src/lib/errorTracker.ts';
+import {
+  DEFAULT_FEATURE_FLAGS,
+  FEATURE_FLAG_KEYS,
+  normalizeFeatureFlags,
+  type FeatureFlagsMap,
+} from './src/lib/featureFlags.ts';
+
 const PORT = Number(process.env.PORT || 3000);
+const APP_ENV = String(process.env.APP_ENV || process.env.NODE_ENV || 'development').trim().toLowerCase();
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024;
-const MATERIALS_BASE_DIR = path.resolve(process.cwd(), '.data', 'materials');
-const XP_BASE_DIR = path.resolve(process.cwd(), '.data', 'xp');
+const DATA_BASE_DIR = process.env.BOT_BRAIN_DATA_DIR?.trim()
+  ? path.resolve(process.env.BOT_BRAIN_DATA_DIR.trim())
+  : path.resolve(process.cwd(), '.data');
+const MATERIALS_BASE_DIR = path.join(DATA_BASE_DIR, 'materials');
+const XP_BASE_DIR = path.join(DATA_BASE_DIR, 'xp');
+const CONFIG_BASE_DIR = path.join(DATA_BASE_DIR, 'config');
+const FEATURE_FLAGS_FILE = path.join(CONFIG_BASE_DIR, 'feature-flags.json');
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]{1,128}$/;
+
+function parseEnvBoolean(value: string | undefined, fallback: boolean): boolean {
+  if (value === undefined || value.trim() === '') return fallback;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'false' || normalized === '0' || normalized === 'off' || normalized === 'no') {
+    return false;
+  }
+  if (normalized === 'true' || normalized === '1' || normalized === 'on' || normalized === 'yes') {
+    return true;
+  }
+  return fallback;
+}
+
+function getEnvDefaultFeatureFlags(): FeatureFlagsMap {
+  return {
+    arena: parseEnvBoolean(process.env.FLAG_ARENA_ENABLED, DEFAULT_FEATURE_FLAGS.arena),
+    pvp: parseEnvBoolean(process.env.FLAG_PVP_ENABLED, DEFAULT_FEATURE_FLAGS.pvp),
+    tutor: parseEnvBoolean(process.env.FLAG_TUTOR_ENABLED, DEFAULT_FEATURE_FLAGS.tutor),
+    materials: parseEnvBoolean(process.env.FLAG_MATERIALS_ENABLED, DEFAULT_FEATURE_FLAGS.materials),
+    shop: parseEnvBoolean(process.env.FLAG_SHOP_ENABLED, DEFAULT_FEATURE_FLAGS.shop),
+    royale: parseEnvBoolean(process.env.FLAG_ROYALE_ENABLED, DEFAULT_FEATURE_FLAGS.royale),
+    visualExplorer: parseEnvBoolean(
+      process.env.FLAG_VISUAL_EXPLORER_ENABLED,
+      DEFAULT_FEATURE_FLAGS.visualExplorer,
+    ),
+  };
+}
+
+function loadFeatureFlags(): FeatureFlagsMap {
+  const base = getEnvDefaultFeatureFlags();
+  try {
+    if (!fs.existsSync(FEATURE_FLAGS_FILE)) return base;
+    const raw = JSON.parse(fs.readFileSync(FEATURE_FLAGS_FILE, 'utf8')) as unknown;
+    return normalizeFeatureFlags({...base, ...(raw && typeof raw === 'object' ? raw : {})});
+  } catch {
+    return base;
+  }
+}
+
+function saveFeatureFlags(nextFlags: FeatureFlagsMap): void {
+  fs.mkdirSync(CONFIG_BASE_DIR, {recursive: true});
+  const tmpFile = `${FEATURE_FLAGS_FILE}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpFile, JSON.stringify(nextFlags, null, 2), 'utf8');
+  fs.renameSync(tmpFile, FEATURE_FLAGS_FILE);
+}
+
+const CLIENT_ERROR_RATE_WINDOW_MS = 60_000;
+const CLIENT_ERROR_RATE_MAX_PER_IP = 20;
+const clientErrorRateMap = new Map<string, {windowStart: number; count: number}>();
+
+function allowClientErrorReport(clientKey: string, nowMs = Date.now()): boolean {
+  const current = clientErrorRateMap.get(clientKey);
+  if (!current || nowMs - current.windowStart > CLIENT_ERROR_RATE_WINDOW_MS) {
+    clientErrorRateMap.set(clientKey, {windowStart: nowMs, count: 1});
+    if (clientErrorRateMap.size > 500) {
+      for (const [k, v] of clientErrorRateMap) {
+        if (nowMs - v.windowStart > CLIENT_ERROR_RATE_WINDOW_MS) {
+          clientErrorRateMap.delete(k);
+        }
+      }
+    }
+    return true;
+  }
+  if (current.count >= CLIENT_ERROR_RATE_MAX_PER_IP) return false;
+  current.count += 1;
+  return true;
+}
+
+function checkDataDirWritable(): boolean {
+  try {
+    fs.mkdirSync(DATA_BASE_DIR, {recursive: true});
+    const probe = path.join(DATA_BASE_DIR, `.readiness-${process.pid}`);
+    fs.writeFileSync(probe, 'ok', 'utf8');
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 // Server-authoritative XP configuration (never trust client-supplied XP values)
 const XP_REWARDS = {
@@ -262,6 +366,7 @@ interface XpLedger {
   arenaDailyCoins: Record<string, number>;
   arenaMatches: Record<string, ServerArenaMatch>;
   arenaHistory: ArenaBattleRecord[];
+  arenaRecentQuestions?: ArenaQuestionHistoryItem[];
   royaleUsedTokens: number;
   royaleClaimedIds: string[];
   royaleHistory: RoyaleClaimHistoryRecord[];
@@ -500,6 +605,7 @@ function emptyLedger(uid: string): XpLedger {
     arenaDailyCoins: {},
     arenaMatches: {},
     arenaHistory: [],
+    arenaRecentQuestions: [],
     royaleUsedTokens: 0,
     royaleClaimedIds: [],
     royaleHistory: [],
@@ -605,6 +711,21 @@ function loadXpLedger(uid: string): XpLedger {
       arenaDailyCoins: raw.arenaDailyCoins && typeof raw.arenaDailyCoins === 'object' ? raw.arenaDailyCoins : {},
       arenaMatches: raw.arenaMatches && typeof raw.arenaMatches === 'object' ? raw.arenaMatches : {},
       arenaHistory: Array.isArray(raw.arenaHistory) ? raw.arenaHistory : [],
+      arenaRecentQuestions: Array.isArray(raw.arenaRecentQuestions)
+        ? raw.arenaRecentQuestions
+            .filter(
+              (item): item is ArenaQuestionHistoryItem =>
+                Boolean(item) &&
+                typeof item === 'object' &&
+                typeof item.hash === 'string' &&
+                typeof item.normalized === 'string' &&
+                typeof item.snippet === 'string' &&
+                typeof item.subject === 'string' &&
+                typeof item.difficulty === 'string' &&
+                typeof item.askedAtMs === 'number',
+            )
+            .slice(-60)
+        : [],
       royaleUsedTokens: typeof raw.royaleUsedTokens === 'number' && raw.royaleUsedTokens >= 0 ? Math.floor(raw.royaleUsedTokens) : 0,
       royaleClaimedIds: Array.isArray(raw.royaleClaimedIds) ? raw.royaleClaimedIds.filter((s): s is string => typeof s === 'string') : [],
       royaleHistory: Array.isArray(raw.royaleHistory) ? raw.royaleHistory : [],
@@ -1625,6 +1746,7 @@ const firebaseJWKS = createRemoteJWKSet(
 interface AuthedUser {
   uid: string;
   emailVerified: boolean;
+  email?: string;
 }
 
 interface AuthedRequest extends Request {
@@ -1642,10 +1764,12 @@ async function verifyFirebaseIdToken(token: string): Promise<AuthedUser | null> 
     });
     const uid = typeof payload.sub === 'string' ? payload.sub : '';
     const emailVerified = payload.email_verified === true;
+    const email =
+      emailVerified && typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : undefined;
     if (!uid || !SAFE_ID_PATTERN.test(uid)) {
       return null;
     }
-    return {uid, emailVerified};
+    return {uid, emailVerified, email};
   } catch {
     return null;
   }
@@ -1812,14 +1936,110 @@ const upload = multer({
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
+  app.use((_req: Request, res: Response, next: NextFunction) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
   app.use(express.json({limit: '1mb'}));
 
   app.get('/api/health', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
     res.json({
       status: 'ok',
+      environment: APP_ENV,
       aiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
       maxUploadBytes: MAX_UPLOAD_BYTES,
     });
+  });
+
+  app.get('/api/health/live', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({
+      status: 'live',
+      uptimeSec: Math.round(process.uptime()),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/health/ready', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const storageReady = checkDataDirWritable();
+    const aiConfigured = Boolean(
+      process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY',
+    );
+    const mem = process.memoryUsage();
+    const ready = storageReady;
+    res.status(ready ? 200 : 503).json({
+      status: ready ? 'ready' : 'degraded',
+      environment: APP_ENV,
+      checks: {
+        storageWritable: storageReady,
+        aiConfigured,
+        authConfigured: Boolean(firebaseProjectId),
+      },
+      uptimeSec: Math.round(process.uptime()),
+      memoryRssMb: Math.round(mem.rss / (1024 * 1024)),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  app.get('/api/config/flags', (_req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'public, max-age=30');
+    res.json({
+      environment: APP_ENV,
+      flags: loadFeatureFlags(),
+    });
+  });
+
+  app.post('/api/admin/flags', requireAuth, (req: AuthedRequest, res: Response) => {
+    const adminEmail = String(process.env.ADMIN_EMAIL || '').trim().toLowerCase();
+    if (!adminEmail || !req.authedUser?.emailVerified || req.authedUser.email !== adminEmail) {
+      res.status(403).json({error: 'Administrator authorization required.'});
+      return;
+    }
+    const body = req.body as {flags?: unknown};
+    if (!body || typeof body !== 'object' || !body.flags || typeof body.flags !== 'object') {
+      res.status(400).json({error: 'Expected a flags object in request body.'});
+      return;
+    }
+    const current = loadFeatureFlags();
+    const incoming = body.flags as Record<string, unknown>;
+    const updated: FeatureFlagsMap = {...current};
+    for (const key of FEATURE_FLAG_KEYS) {
+      if (typeof incoming[key] === 'boolean') {
+        updated[key] = incoming[key] as boolean;
+      }
+    }
+    try {
+      saveFeatureFlags(updated);
+      res.json({environment: APP_ENV, flags: updated});
+    } catch {
+      res.status(500).json({error: 'Could not persist feature flag update.'});
+    }
+  });
+
+  app.post('/api/client-error', (req: Request, res: Response) => {
+    const clientIp = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+      .split(',')[0]
+      .trim()
+      .slice(0, 64);
+    if (!allowClientErrorReport(clientIp)) {
+      res.status(429).json({error: 'Too many diagnostic reports.'});
+      return;
+    }
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const sanitized = {
+      source: redactSensitiveText(body.source || 'client', 80),
+      severity: body.severity === 'fatal' || body.severity === 'warning' ? body.severity : 'error',
+      name: redactSensitiveText(body.name || 'Error', 80),
+      message: redactSensitiveText(body.message || 'Unknown client error', 400),
+      route: redactSensitiveText(body.route || '/', 120),
+      timestamp: new Date().toISOString(),
+    };
+    console.error('[client-error]', JSON.stringify(sanitized));
+    res.status(204).end();
   });
 
   // Strictly allowlisted chunked GLB endpoint so large models (>32 MiB, e.g. bhima.glb)
@@ -3493,68 +3713,251 @@ async function startServer() {
     }
   }
 
-  async function generateSuperpowerQuestion(params: {
-    uid: string;
-    subject: string;
-    questionDifficulty: ArenaQuestionDifficulty;
-    studentLevel: number;
-    classLevel: string;
-    abilityName: string;
-    tier: ArenaAbilityTier;
-    materialId: string | null;
-    usedQuestionHashes: string[];
-  }): Promise<{question: ServerArenaQuestion; fromMaterialName: string | null}> {
-    let attachmentBlock: Record<string, unknown> | null = null;
-    let fromMaterialName: string | null = null;
+  const arenaQuestionPrep = new ArenaQuestionPreparationManager({
+    targetBufferDepth: 2,
+    liveTimeoutMs: 2300,
+    prewarmTimeoutMs: 5500,
+  });
 
-    if (params.materialId) {
-      const loaded = loadOwnedMaterialForArena(params.uid, params.materialId);
-      if (!loaded.ok) {
-        throw Object.assign(new Error(loaded.error), {statusCode: loaded.status});
+  function loadOwnedMaterialAttachmentCached(
+    uid: string,
+    materialId: string,
+  ):
+    | {ok: true; fromMaterialName: string; attachmentBlock: Record<string, unknown>}
+    | {ok: false; status: number; error: string} {
+    if (!SAFE_ID_PATTERN.test(materialId)) {
+      return {ok: false, status: 400, error: 'Invalid study material reference.'};
+    }
+    try {
+      const {metaPath} = getMaterialPaths(uid, materialId);
+      if (!fs.existsSync(metaPath)) {
+        return {
+          ok: false,
+          status: 404,
+          error: 'Selected study note is not on the server. Please upload it again.',
+        };
       }
-      fromMaterialName = loaded.meta.fileName;
-      if (loaded.meta.mimeType === 'application/pdf') {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as StoredMeta;
+      if (meta.ownerId !== uid) {
+        return {ok: false, status: 403, error: 'You do not have permission to access this study material.'};
+      }
+      const {dataPath} = getMaterialPaths(uid, materialId, meta.storageExt);
+      if (!fs.existsSync(dataPath)) {
+        return {
+          ok: false,
+          status: 404,
+          error: 'Selected file could not be loaded from private storage. Please re-upload it.',
+        };
+      }
+      const stat = fs.statSync(dataPath);
+      const cached = arenaQuestionPrep.getCachedMaterial(uid, materialId, stat.size, stat.mtimeMs);
+      if (cached) {
+        return {
+          ok: true,
+          fromMaterialName: cached.fromMaterialName,
+          attachmentBlock: cached.attachmentBlock,
+        };
+      }
+
+      const bytes = fs.readFileSync(dataPath);
+      const fromMaterialName = meta.fileName;
+      let attachmentBlock: Record<string, unknown>;
+      if (meta.mimeType === 'application/pdf') {
         attachmentBlock = {
           type: 'document',
           mime_type: 'application/pdf',
-          data: loaded.bytes.toString('base64'),
+          data: bytes.toString('base64'),
         };
-      } else if (loaded.meta.mimeType.startsWith('image/')) {
+      } else if (meta.mimeType.startsWith('image/')) {
         attachmentBlock = {
           type: 'image',
-          mime_type: loaded.meta.mimeType,
-          data: loaded.bytes.toString('base64'),
+          mime_type: meta.mimeType,
+          data: bytes.toString('base64'),
         };
       } else {
         attachmentBlock = {
           type: 'text',
-          text: `Student private note "${loaded.meta.fileName}":\n---\n${loaded.bytes.toString('utf8').slice(0, 18000)}\n---`,
+          text: `Student private note "${meta.fileName}":\n---\n${bytes.toString('utf8').slice(0, 18000)}\n---`,
         };
       }
+      arenaQuestionPrep.setCachedMaterial(uid, materialId, {
+        fromMaterialName,
+        attachmentBlock,
+        sizeBytes: stat.size,
+        mtimeMs: stat.mtimeMs,
+        cachedAtMs: Date.now(),
+      });
+      return {ok: true, fromMaterialName, attachmentBlock};
+    } catch {
+      return {ok: false, status: 500, error: 'Unable to load the selected study note.'};
+    }
+  }
+
+  function buildFallbackQuestionBundle(
+    ctx: Omit<GenerateQuestionContext, 'timeoutMs'>,
+    fromMaterialName: string | null,
+  ): GeneratedArenaQuestionBundle {
+    const usedSet = new Set(ctx.usedQuestionHashes);
+    const recentHistory = ctx.recentQuestions ?? [];
+    const subjLower = ctx.subject.trim().toLowerCase();
+    const subjectMatches = ARENA_FALLBACK_QUESTION_BANK.filter(
+      (q) => q.subject.toLowerCase() === subjLower,
+    );
+    const sameDiff = subjectMatches.filter((q) => q.difficulty === ctx.questionDifficulty);
+    // Prefer matching difficulty first, then other difficulties in the same subject
+    const preferredPool = sameDiff.length > 0 ? sameDiff : subjectMatches;
+    const secondaryPool = sameDiff.length > 0
+      ? subjectMatches.filter((q) => q.difficulty !== ctx.questionDifficulty)
+      : [];
+    const allCandidates = [...preferredPool, ...secondaryPool];
+
+    if (allCandidates.length === 0) {
+      throw Object.assign(
+        new Error(
+          `Could not prepare a "${ctx.subject}" (${ctx.questionDifficulty}) question right now. Please retry.`,
+        ),
+        {statusCode: 503},
+      );
     }
 
-    const usedSet = new Set(params.usedQuestionHashes);
+    const avoidSet = new Set(
+      (ctx.avoidPrompts ?? []).map((p) => normalizeQuestionPrompt(p)).filter(Boolean),
+    );
+    const shuffleCopy = <T,>(items: T[]): T[] => {
+      const arr = [...items];
+      for (let i = arr.length - 1; i > 0; i -= 1) {
+        const j = crypto.randomInt(0, i + 1);
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+      }
+      return arr;
+    };
+
+    const pickFresh = (candidates: typeof allCandidates) =>
+      shuffleCopy(candidates).find((q) => {
+        if (avoidSet.has(normalizeQuestionPrompt(q.prompt))) return false;
+        return !isQuestionDuplicateOrSimilar(q.prompt, recentHistory, usedSet);
+      });
+
+    // Tier 1: Strictly unused + semantically distinct in same difficulty
+    let picked = pickFresh(preferredPool);
+    // Tier 2: Strictly unused + semantically distinct in same subject (adjacent difficulty)
+    if (!picked && secondaryPool.length > 0) {
+      picked = pickFresh(secondaryPool);
+    }
+
+    // Tier 3: Pool exhausted — pick the LEAST recently asked candidate, strictly excluding the last 3–5 prompts
+    if (!picked) {
+      const recentSameSubj = recentHistory.filter(
+        (item) => item.subject.trim().toLowerCase() === subjLower,
+      );
+      const excludeCount = Math.min(Math.max(1, allCandidates.length - 1), 5);
+      const forbiddenRecentNorms = new Set(
+        recentSameSubj.slice(-excludeCount).map((item) => item.normalized),
+      );
+      const lastAskedByNorm = new Map<string, number>();
+      for (const item of recentSameSubj) {
+        const prev = lastAskedByNorm.get(item.normalized) ?? 0;
+        if (item.askedAtMs >= prev) {
+          lastAskedByNorm.set(item.normalized, item.askedAtMs);
+        }
+      }
+
+      const eligible = allCandidates.filter(
+        (q) =>
+          !forbiddenRecentNorms.has(normalizeQuestionPrompt(q.prompt)) &&
+          !avoidSet.has(normalizeQuestionPrompt(q.prompt)),
+      );
+      const rankPool = eligible.length > 0 ? eligible : allCandidates;
+      const scored = shuffleCopy(rankPool).map((q) => ({
+        q,
+        lastAsked: lastAskedByNorm.get(normalizeQuestionPrompt(q.prompt)) ?? 0,
+      }));
+      scored.sort((a, b) => a.lastAsked - b.lastAsked);
+      picked = scored[0].q;
+    }
+
+    return {
+      source: 'fallback',
+      fromMaterialName,
+      question: {
+        id: `spq_${crypto.randomBytes(6).toString('hex')}`,
+        prompt: picked.prompt,
+        options: [...picked.options],
+        correctIndex: picked.correctIndex,
+        explanation: picked.explanation,
+      },
+    };
+  }
+
+  const ARENA_TOPIC_ANGLES = [
+    'core conceptual reasoning',
+    'real-world application scenario',
+    'cause-and-effect analysis',
+    'comparing two related concepts',
+    'common misconception check',
+    'quantitative or structural deduction',
+    'step-by-step problem solving',
+    'historical/scientific principle in context',
+  ] as const;
+
+  async function tryGenerateAiQuestionBundle(
+    ctx: GenerateQuestionContext,
+    attachmentBlock: Record<string, unknown> | null,
+    fromMaterialName: string | null,
+  ): Promise<GeneratedArenaQuestionBundle | null> {
+    const ai = getGeminiClient();
+    if (!ai) return null;
+
+    const usedSet = new Set(ctx.usedQuestionHashes);
+    const subjLower = ctx.subject.trim().toLowerCase();
+    const recentHistory = ctx.recentQuestions ?? [];
+    const recentForSubject = recentHistory
+      .filter((item) => item.subject.trim().toLowerCase() === subjLower)
+      .slice(-12);
     const diffGuide: Record<ArenaQuestionDifficulty, string> = {
       Easy: 'Foundational concept recall or direct 1-step reasoning appropriate for a confident warm-up.',
       Medium: 'Applied multi-step understanding connecting principles to a real example.',
       Hard: 'Deep analytical reasoning, edge-case evaluation, or multi-concept synthesis (never trivial trivia).',
     };
 
-    const ai = getGeminiClient();
-    if (ai) {
+    const deadlineMs = Date.now() + Math.max(400, ctx.timeoutMs);
+    const rejectedThisCall: string[] = [...(ctx.avoidPrompts ?? [])];
+    const maxAttempts = 2;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs < 700) break;
+
+      const angle = ARENA_TOPIC_ANGLES[crypto.randomInt(0, ARENA_TOPIC_ANGLES.length)];
+      const forbiddenSnippets = Array.from(
+        new Set([
+          ...recentForSubject.map((item) => item.snippet),
+          ...rejectedThisCall.map((p) => p.trim().slice(0, 140)),
+        ]),
+      )
+        .filter(Boolean)
+        .slice(-12);
+
       try {
         const textPrompt = [
-          `Generate 1 crisp educational multiple-choice question to unlock the "${params.abilityName}" (${params.tier.toUpperCase()}) superpower in Bot_ brain Fight Arena.`,
-          `Subject: "${params.subject}".`,
-          `Difficulty: "${params.questionDifficulty}" — ${diffGuide[params.questionDifficulty]}`,
-          params.classLevel ? `Student class/grade: ${params.classLevel}.` : '',
-          `Student mastery level: ${params.studentLevel}/20.`,
+          `Generate 1 crisp educational multiple-choice question to unlock the "${ctx.abilityName}" (${ctx.tier.toUpperCase()}) superpower in Bot_ brain Fight Arena.`,
+          `Subject: "${ctx.subject}".`,
+          `Difficulty: "${ctx.questionDifficulty}" — ${diffGuide[ctx.questionDifficulty]}`,
+          `Focus angle for variety: ${angle}.`,
+          ctx.classLevel ? `Student class/grade: ${ctx.classLevel}.` : '',
+          `Student mastery level: ${ctx.studentLevel}/20.`,
           fromMaterialName
             ? `Ground the question directly in key facts or concepts from the student's uploaded private study note "${fromMaterialName}".`
             : '',
-          usedSet.size > 0
-            ? `Produce a brand-new question distinctly different from previous prompts (${usedSet.size} already asked).`
-            : '',
+          forbiddenSnippets.length > 0
+            ? [
+                'FORBIDDEN RECENT QUESTIONS & TOPICS — DO NOT repeat, paraphrase, or ask about the same fact, formula, or scenario as ANY of these:',
+                ...forbiddenSnippets.map((s, idx) => `${idx + 1}. "${s}"`),
+                'Pick a completely different subtopic inside the subject.',
+              ].join('\n')
+            : usedSet.size > 0
+              ? `Produce a brand-new question distinctly different from previous prompts (${usedSet.size} already asked).`
+              : '',
           'Provide 4 distinct options, integer correctIndex 0..3, and a concise 1–2 sentence educational explanation.',
         ]
           .filter(Boolean)
@@ -3564,11 +3967,11 @@ async function startServer() {
           ? [attachmentBlock, {type: 'text', text: textPrompt}]
           : textPrompt;
 
-        const interaction = await ai.interactions.create({
+        const interactionPromise = ai.interactions.create({
           model: 'gemini-helium',
           input: inputPayload as unknown as string,
           system_instruction:
-            'You are Bot_ brain Arena Question Master. Return strictly valid JSON matching the schema with an accurate, non-violent educational question.',
+            'You are Bot_ brain Arena Question Master. Return strictly valid JSON matching the schema with an accurate, non-violent educational question. Never repeat or paraphrase forbidden recent prompts.',
           store: false,
           response_format: {
             type: 'text',
@@ -3585,75 +3988,185 @@ async function startServer() {
             },
           },
         });
+
+        const interaction = await Promise.race([
+          interactionPromise,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), remainingMs)),
+        ]);
+        if (!interaction) return null;
+
         const raw = interaction.output_text?.trim();
-        if (raw) {
-          const parsed = JSON.parse(raw) as {
-            prompt?: string;
-            options?: string[];
-            correctIndex?: number;
-            explanation?: string;
-          };
+        if (!raw) continue;
+
+        const parsed = JSON.parse(raw) as {
+          prompt?: string;
+          options?: string[];
+          correctIndex?: number;
+          explanation?: string;
+        };
+        if (
+          typeof parsed.prompt === 'string' &&
+          parsed.prompt.trim().length > 6 &&
+          Array.isArray(parsed.options) &&
+          parsed.options.length === 4 &&
+          typeof parsed.correctIndex === 'number' &&
+          parsed.correctIndex >= 0 &&
+          parsed.correctIndex <= 3
+        ) {
+          const promptClean = parsed.prompt.trim().slice(0, 360);
+          const avoidMatches = rejectedThisCall.some(
+            (p) => normalizeQuestionPrompt(p) === normalizeQuestionPrompt(promptClean),
+          );
           if (
-            typeof parsed.prompt === 'string' &&
-            parsed.prompt.trim().length > 6 &&
-            Array.isArray(parsed.options) &&
-            parsed.options.length === 4 &&
-            typeof parsed.correctIndex === 'number' &&
-            parsed.correctIndex >= 0 &&
-            parsed.correctIndex <= 3
+            !avoidMatches &&
+            !isQuestionDuplicateOrSimilar(promptClean, recentHistory, usedSet)
           ) {
-            const promptClean = parsed.prompt.trim().slice(0, 360);
-            const h = shortHash(promptClean.toLowerCase());
-            if (!usedSet.has(h)) {
-              return {
-                fromMaterialName,
-                question: {
-                  id: `spq_${crypto.randomBytes(6).toString('hex')}`,
-                  prompt: promptClean,
-                  options: parsed.options.map((o) => String(o).trim().slice(0, 180)),
-                  correctIndex: Math.floor(parsed.correctIndex),
-                  explanation:
-                    typeof parsed.explanation === 'string' && parsed.explanation.trim()
-                      ? parsed.explanation.trim().slice(0, 320)
-                      : 'Great thinking! Reviewing core concepts strengthens every skill.',
-                },
-              };
-            }
+            return {
+              source: 'ai',
+              fromMaterialName,
+              question: {
+                id: `spq_${crypto.randomBytes(6).toString('hex')}`,
+                prompt: promptClean,
+                options: parsed.options.map((o) => String(o).trim().slice(0, 180)),
+                correctIndex: Math.floor(parsed.correctIndex),
+                explanation:
+                  typeof parsed.explanation === 'string' && parsed.explanation.trim()
+                    ? parsed.explanation.trim().slice(0, 320)
+                    : 'Great thinking! Reviewing core concepts strengthens every skill.',
+              },
+            };
           }
+          // Duplicate/similar question produced — retry with explicit avoidance hint
+          rejectedThisCall.push(promptClean);
         }
       } catch {
-        // Fall through cleanly to calibrated bank
+        // Bounded fallback will handle cleanly
       }
     }
+    return null;
+  }
 
-    const subjLower = params.subject.trim().toLowerCase();
-    const subjectMatches = ARENA_FALLBACK_QUESTION_BANK.filter(
-      (q) => q.subject.toLowerCase() === subjLower,
-    );
-    const sameDiff = subjectMatches.filter((q) => q.difficulty === params.questionDifficulty);
-    const pool = sameDiff.length > 0 ? [...sameDiff, ...subjectMatches] : subjectMatches;
-    if (pool.length === 0) {
-      throw Object.assign(
-        new Error(
-          `Could not prepare a "${params.subject}" (${params.questionDifficulty}) question right now. Please retry.`,
-        ),
-        {statusCode: 503},
-      );
+  function mergeRecentQuestionHistory(
+    ledgerRecent: ReadonlyArray<ArenaQuestionHistoryItem> | undefined,
+    sessionRecent: ReadonlyArray<ArenaQuestionHistoryItem>,
+  ): ArenaQuestionHistoryItem[] {
+    const byNorm = new Map<string, ArenaQuestionHistoryItem>();
+    for (const item of [...(ledgerRecent ?? []), ...sessionRecent]) {
+      if (!item || !item.normalized) continue;
+      const existing = byNorm.get(item.normalized);
+      if (!existing || item.askedAtMs >= existing.askedAtMs) {
+        byNorm.set(item.normalized, item);
+      }
     }
-    const picked =
-      pool.find((q) => !usedSet.has(shortHash(q.prompt.toLowerCase()))) ||
-      pool[crypto.randomInt(0, pool.length)];
+    return Array.from(byNorm.values())
+      .sort((a, b) => a.askedAtMs - b.askedAtMs)
+      .slice(-80);
+  }
+
+  async function prepareArenaQuestionForMatch(params: {
+    uid: string;
+    matchId: string;
+    subject: string;
+    questionDifficulty: ArenaQuestionDifficulty;
+    studentLevel: number;
+    classLevel: string;
+    abilityName: string;
+    tier: ArenaAbilityTier;
+    materialId: string | null;
+    usedQuestionHashes: string[];
+    recentQuestions?: ArenaQuestionHistoryItem[];
+  }): Promise<{question: ServerArenaQuestion; fromMaterialName: string | null}> {
+    let attachmentBlock: Record<string, unknown> | null = null;
+    let fromMaterialName: string | null = null;
+
+    if (params.materialId) {
+      const loaded = loadOwnedMaterialAttachmentCached(params.uid, params.materialId);
+      if (!loaded.ok) {
+        throw Object.assign(new Error(loaded.error), {statusCode: loaded.status});
+      }
+      attachmentBlock = loaded.attachmentBlock;
+      fromMaterialName = loaded.fromMaterialName;
+    }
+
+    const sessionRecent = arenaQuestionPrep.getSessionRecentQuestions({
+      uid: params.uid,
+      subject: params.subject,
+      questionDifficulty: params.questionDifficulty,
+      materialId: params.materialId,
+    });
+    const combinedRecent = mergeRecentQuestionHistory(params.recentQuestions, sessionRecent);
+
+    const bundle = await arenaQuestionPrep.obtainQuestion({
+      ctx: {
+        uid: params.uid,
+        matchId: params.matchId,
+        subject: params.subject,
+        questionDifficulty: params.questionDifficulty,
+        studentLevel: params.studentLevel,
+        classLevel: params.classLevel,
+        abilityName: params.abilityName,
+        tier: params.tier,
+        materialId: params.materialId,
+        usedQuestionHashes: params.usedQuestionHashes,
+        recentQuestions: combinedRecent,
+      },
+      generateOne: (ctx) => tryGenerateAiQuestionBundle(ctx, attachmentBlock, fromMaterialName),
+      fallback: (ctx) => buildFallbackQuestionBundle(ctx, fromMaterialName),
+    });
 
     return {
-      fromMaterialName,
-      question: {
-        id: `spq_${crypto.randomBytes(6).toString('hex')}`,
-        prompt: picked.prompt,
-        options: [...picked.options],
-        correctIndex: picked.correctIndex,
-        explanation: picked.explanation,
-      },
+      question: bundle.question,
+      fromMaterialName: bundle.fromMaterialName,
     };
+  }
+
+  function prewarmArenaMatchQuestions(params: {
+    uid: string;
+    matchId: string;
+    subject: string;
+    questionDifficulty: ArenaQuestionDifficulty;
+    studentLevel: number;
+    classLevel: string;
+    materialId: string | null;
+    usedQuestionHashes: string[];
+    recentQuestions?: ArenaQuestionHistoryItem[];
+  }): void {
+    const cleanSubject = params.subject.trim();
+    if (!cleanSubject || cleanSubject.toLowerCase() === 'select subject') return;
+
+    let attachmentBlock: Record<string, unknown> | null = null;
+    let fromMaterialName: string | null = null;
+    if (params.materialId) {
+      const loaded = loadOwnedMaterialAttachmentCached(params.uid, params.materialId);
+      if (!loaded.ok) return;
+      attachmentBlock = loaded.attachmentBlock;
+      fromMaterialName = loaded.fromMaterialName;
+    }
+
+    const sessionRecent = arenaQuestionPrep.getSessionRecentQuestions({
+      uid: params.uid,
+      subject: cleanSubject,
+      questionDifficulty: params.questionDifficulty,
+      materialId: params.materialId,
+    });
+    const combinedRecent = mergeRecentQuestionHistory(params.recentQuestions, sessionRecent);
+
+    arenaQuestionPrep.prewarm({
+      ctx: {
+        uid: params.uid,
+        matchId: params.matchId,
+        subject: cleanSubject,
+        questionDifficulty: params.questionDifficulty,
+        studentLevel: params.studentLevel,
+        classLevel: params.classLevel,
+        abilityName: 'Arena Strike',
+        tier: 'basic',
+        materialId: params.materialId,
+        usedQuestionHashes: params.usedQuestionHashes,
+        recentQuestions: combinedRecent,
+      },
+      generateOne: (ctx) => tryGenerateAiQuestionBundle(ctx, attachmentBlock, fromMaterialName),
+    });
   }
 
   function finalizeArenaMatch(
@@ -3667,6 +4180,7 @@ async function startServer() {
     match.pausedAtMs = null;
     match.pendingChallenge = null;
     match.completedAt = new Date().toISOString();
+    arenaQuestionPrep.clearMatch(match.matchId);
 
     const mode: ArenaGameMode = match.mode || 'practice';
     const opponent = ARENA_AI_OPPONENTS.find((o) => o.id === match.opponentId);
@@ -3965,6 +4479,17 @@ async function startServer() {
       }
 
       saveXpLedger(ledger);
+      prewarmArenaMatchQuestions({
+        uid: user.uid,
+        matchId: match.matchId,
+        subject: match.subject,
+        questionDifficulty: match.questionDifficulty || 'Medium',
+        studentLevel: match.studentLevel || 1,
+        classLevel: match.classLevel || '',
+        materialId: match.materialId,
+        usedQuestionHashes: match.usedQuestionHashes,
+        recentQuestions: ledger.arenaRecentQuestions,
+      });
       res.json({
         match: toPublicArenaMatch(match),
         arenaState: buildArenaStatePayload(ledger, user.uid),
@@ -4307,17 +4832,47 @@ async function startServer() {
         match.subject = activeSubject;
       }
 
-      const generated = await generateSuperpowerQuestion({
+      const snapQuestionDifficulty = match.questionDifficulty || 'Medium';
+      const snapStudentLevel = match.studentLevel || 1;
+      const snapClassLevel = match.classLevel || '';
+      const snapMaterialId = match.materialId;
+      const snapUsedHashes = [...match.usedQuestionHashes];
+      const snapRecentQuestions = [...(ledger.arenaRecentQuestions ?? [])];
+      const snapHeroPos = match.heroPos ? {...match.heroPos} : undefined;
+      const snapOppPos = match.opponentPos ? {...match.opponentPos} : undefined;
+      const snapPosSyncMs = match.lastPosSyncMs;
+
+      const generated = await prepareArenaQuestionForMatch({
         uid: user.uid,
+        matchId,
         subject: activeSubject,
-        questionDifficulty: match.questionDifficulty || 'Medium',
-        studentLevel: match.studentLevel || 1,
-        classLevel: match.classLevel || '',
+        questionDifficulty: snapQuestionDifficulty,
+        studentLevel: snapStudentLevel,
+        classLevel: snapClassLevel,
         abilityName: targetSlot.name,
         tier: targetSlot.tier,
-        materialId: match.materialId,
-        usedQuestionHashes: match.usedQuestionHashes,
+        materialId: snapMaterialId,
+        usedQuestionHashes: snapUsedHashes,
+        recentQuestions: snapRecentQuestions,
       });
+
+      // Re-load ledger AFTER async generation so concurrent sync/ai-tick writes are never clobbered
+      const freshLedger = loadXpLedger(user.uid);
+      const freshMatch = freshLedger.arenaMatches[matchId];
+      if (!freshMatch || freshMatch.status !== 'active') {
+        res.status(409).json({error: 'Match is no longer active.'});
+        return;
+      }
+      if (freshMatch.pendingChallenge) {
+        res.json({match: toPublicArenaMatch(freshMatch)});
+        return;
+      }
+      if (freshMatch.subject !== activeSubject) {
+        freshMatch.subject = activeSubject;
+      }
+      if (snapHeroPos) freshMatch.heroPos = snapHeroPos;
+      if (snapOppPos) freshMatch.opponentPos = snapOppPos;
+      if (snapPosSyncMs) freshMatch.lastPosSyncMs = snapPosSyncMs;
 
       const rawAttackId =
         typeof body.pendingAttackId === 'string' ? body.pendingAttackId.trim() : '';
@@ -4327,9 +4882,32 @@ async function startServer() {
           : `atk_${crypto.randomBytes(8).toString('hex')}`;
 
       const pausedAt = Date.now();
-      match.pausedAtMs = pausedAt;
-      match.usedQuestionHashes.push(shortHash(generated.question.prompt.toLowerCase()));
-      match.pendingChallenge = {
+      freshMatch.pausedAtMs = pausedAt;
+      const askedNormHash = hashNormalizedQuestion(generated.question.prompt);
+      const askedRawHash = hashRawQuestionPrompt(generated.question.prompt);
+      freshMatch.usedQuestionHashes.push(askedNormHash);
+      if (askedRawHash !== askedNormHash) {
+        freshMatch.usedQuestionHashes.push(askedRawHash);
+      }
+      const historyEntry = buildQuestionHistoryEntry(
+        generated.question.prompt,
+        activeSubject,
+        snapQuestionDifficulty,
+        pausedAt,
+      );
+      const prevRecent = (freshLedger.arenaRecentQuestions ?? []).filter(
+        (item) => item.normalized !== historyEntry.normalized,
+      );
+      prevRecent.push(historyEntry);
+      freshLedger.arenaRecentQuestions = prevRecent.slice(-60);
+      arenaQuestionPrep.recordQuestionAsked({
+        uid: user.uid,
+        subject: activeSubject,
+        questionDifficulty: snapQuestionDifficulty,
+        materialId: snapMaterialId,
+        prompt: generated.question.prompt,
+      });
+      freshMatch.pendingChallenge = {
         ...generated.question,
         challengeId: `chq_${crypto.randomBytes(8).toString('hex')}`,
         pendingAttackId,
@@ -4339,10 +4917,10 @@ async function startServer() {
         abilityHindiName: targetSlot.hindiName,
         fromMaterialName: generated.fromMaterialName,
       };
-      match.challengesAttempted += 1;
+      freshMatch.challengesAttempted += 1;
 
-      saveXpLedger(ledger);
-      res.json({match: toPublicArenaMatch(match)});
+      saveXpLedger(freshLedger);
+      res.json({match: toPublicArenaMatch(freshMatch)});
     } catch (err) {
       const status =
         typeof (err as {statusCode?: number})?.statusCode === 'number'
@@ -4486,6 +5064,19 @@ async function startServer() {
       }
 
       saveXpLedger(ledger);
+      if (match.status === 'active') {
+        prewarmArenaMatchQuestions({
+          uid: user.uid,
+          matchId: match.matchId,
+          subject: match.subject,
+          questionDifficulty: match.questionDifficulty || 'Medium',
+          studentLevel: match.studentLevel || 1,
+          classLevel: match.classLevel || '',
+          materialId: match.materialId,
+          usedQuestionHashes: match.usedQuestionHashes,
+          recentQuestions: ledger.arenaRecentQuestions,
+        });
+      }
 
       res.json({
         outcome: {
@@ -5105,11 +5696,59 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        etag: true,
+        acceptRanges: true,
+        setHeaders: (res, filePath) => {
+          const normalized = filePath.replace(/\\/g, '/');
+          if (normalized.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (normalized.includes('/assets/') && /\.(js|css|woff2?)$/i.test(normalized)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (/\.glb$/i.test(normalized)) {
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+            res.setHeader('Accept-Ranges', 'bytes');
+          } else if (/\.(png|jpg|jpeg|webp|svg|ico)$/i.test(normalized)) {
+            res.setHeader('Cache-Control', 'public, max-age=604800');
+          }
+        },
+      }),
+    );
     app.get('*', (_req: Request, res: Response) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  // Global Express error handler — returns sanitized JSON without exposing stack traces or secrets.
+  app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const statusCandidate =
+      err && typeof err === 'object' && 'status' in err
+        ? Number((err as {status?: unknown}).status)
+        : 500;
+    const status =
+      Number.isInteger(statusCandidate) && statusCandidate >= 400 && statusCandidate < 600
+        ? statusCandidate
+        : 500;
+    console.error(
+      '[server-error]',
+      JSON.stringify({
+        method: req.method,
+        path: redactSensitiveText(req.path || '/', 120),
+        status,
+        message: redactSensitiveText(err, 300),
+        timestamp: new Date().toISOString(),
+      }),
+    );
+    res.status(status).json({
+      error: status >= 500 ? 'An unexpected server error occurred. Please try again.' : 'Invalid request.',
+    });
+  });
 
   const httpServer = http.createServer(app);
   const pvpServer = attachArenaMultiplayer(httpServer, {
@@ -5138,7 +5777,16 @@ async function startServer() {
       };
     },
     generateQuestion: async (params) => {
-      return generateSuperpowerQuestion(params);
+      return prepareArenaQuestionForMatch({
+        ...params,
+        matchId: params.matchId || 'pvp',
+      });
+    },
+    prewarmQuestions: (params) => {
+      prewarmArenaMatchQuestions(params);
+    },
+    clearMatchQuestions: (matchId) => {
+      arenaQuestionPrep.clearMatch(matchId);
     },
     validateMaterialOwner: (uid, materialId) => {
       const check = loadOwnedMaterialForArena(uid, materialId);

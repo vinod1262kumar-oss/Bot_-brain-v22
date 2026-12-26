@@ -1,6 +1,10 @@
 import * as THREE from 'three';
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
-import {RoomEnvironment} from 'three/examples/jsm/environments/RoomEnvironment.js';
+import {
+  buildOutdoorColiseumEnvMap,
+  createArenaPbrMaps,
+  type ArenaPbrMapSet,
+} from '@/src/lib/arena3d/pbrMaterials';
 import {getArenaPerfProfile, type ArenaPerfProfile} from '@/src/lib/arena3d/perfConfig';
 import type {ArenaCameraPreset} from '@/src/lib/types';
 
@@ -13,6 +17,8 @@ export interface ColiseumUpdateOptions {
 export interface ColiseumEnvironmentHandle {
   group: THREE.Group;
   fightingPlatformRadius: number;
+  pbrMaps: ArenaPbrMapSet;
+  brazierPositions: Array<[number, number, number]>;
   cameraTargets: Record<ArenaCameraPreset, {pos: THREE.Vector3; look: THREE.Vector3}>;
   setCameraPreset: (preset: ArenaCameraPreset, heroPos?: THREE.Vector3, oppPos?: THREE.Vector3) => void;
   cancelPresetTransition: () => void;
@@ -20,6 +26,7 @@ export interface ColiseumEnvironmentHandle {
   setChaseOrbitTargets: (yawRad: number, pitchRad: number) => void;
   getChaseOrbit: () => {yaw: number; pitch: number; dist: number};
   resetChaseOrbit: (heroPos?: THREE.Vector3, oppPos?: THREE.Vector3) => void;
+  frameFightEnd: (defeatedPos: THREE.Vector3, victorPos: THREE.Vector3) => void;
   setAbilityCameraKick: (strength?: number) => void;
   isChaseActive: () => boolean;
   isFirstPersonActive: () => boolean;
@@ -36,145 +43,25 @@ export interface ColiseumEnvironmentHandle {
 }
 
 /**
- * High-detail 512px procedural sandstone fighting floor matching the reference Floor Design:
- * Concentric golden rings, ashlar stone blocks, radial spokes, and the central winged crest emblem.
+ * Deterministic lightweight 3D vertex displacement helper for weathered sandstone rock clusters.
  */
-function createSandstoneFloorTexture(maxAniso: number): THREE.CanvasTexture {
-  const size = 512;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-
-  const cx = size / 2;
-  const cy = size / 2;
-
-  const grad = ctx.createRadialGradient(cx, cy, 16, cx, cy, size * 0.52);
-  grad.addColorStop(0, '#E3BA7D');
-  grad.addColorStop(0.55, '#CFA366');
-  grad.addColorStop(0.86, '#B8894F');
-  grad.addColorStop(1, '#8D6234');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, size, size);
-
-  // Subtle carved ashlar stone grain
-  for (let i = 0; i < 2400; i += 1) {
-    const x = ((i * 73) % size) + ((i * 19) % 7) - 3;
-    const y = ((i * 137) % size) + ((i * 23) % 7) - 3;
-    ctx.fillStyle = i % 2 === 0 ? 'rgba(92, 58, 24, 0.11)' : 'rgba(255, 238, 198, 0.08)';
-    ctx.fillRect(x, y, 2, 2);
+function buildWeatheredRockGeometry(radius: number): THREE.BufferGeometry {
+  const geo = new THREE.DodecahedronGeometry(radius, 1);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i += 1) {
+    const vx = pos.getX(i);
+    const vy = pos.getY(i);
+    const vz = pos.getZ(i);
+    const n =
+      Math.sin(vx * 3.7 + vy * 2.1 + vz * 1.9) * 0.14 +
+      Math.cos(vx * 6.3 - vz * 4.8) * 0.08;
+    const scale = 1.0 + n;
+    // Slightly flatten bottoms so boulders nest firmly into sandstone dust
+    const yScale = vy < 0 ? 0.68 : 0.92;
+    pos.setXYZ(i, vx * scale * 1.18, vy * scale * yScale, vz * scale);
   }
-
-  // Concentric carved rings matching the reference floor
-  const rings = [
-    {r: size * 0.47, color: 'rgba(104, 64, 24, 0.72)', w: 6},
-    {r: size * 0.42, color: 'rgba(214, 159, 64, 0.72)', w: 4},
-    {r: size * 0.34, color: 'rgba(108, 66, 26, 0.52)', w: 3},
-    {r: size * 0.23, color: 'rgba(218, 164, 66, 0.75)', w: 4},
-    {r: size * 0.145, color: 'rgba(108, 66, 26, 0.6)', w: 3},
-  ];
-  rings.forEach((ring) => {
-    ctx.beginPath();
-    ctx.arc(cx, cy, ring.r, 0, Math.PI * 2);
-    ctx.strokeStyle = ring.color;
-    ctx.lineWidth = ring.w;
-    ctx.stroke();
-  });
-
-  // Radial ancient stone block seams
-  ctx.strokeStyle = 'rgba(94, 56, 22, 0.38)';
-  ctx.lineWidth = 2;
-  for (let i = 0; i < 16; i += 1) {
-    const a = (i / 16) * Math.PI * 2;
-    ctx.beginPath();
-    ctx.moveTo(cx + Math.cos(a) * (size * 0.145), cy + Math.sin(a) * (size * 0.145));
-    ctx.lineTo(cx + Math.cos(a) * (size * 0.47), cy + Math.sin(a) * (size * 0.47));
-    ctx.stroke();
-  }
-
-  // Decorative rune ticks between the outer rings
-  ctx.fillStyle = 'rgba(176, 118, 34, 0.68)';
-  for (let i = 0; i < 24; i += 1) {
-    const a = (i / 24) * Math.PI * 2;
-    ctx.save();
-    ctx.translate(cx + Math.cos(a) * (size * 0.38), cy + Math.sin(a) * (size * 0.38));
-    ctx.rotate(a + Math.PI / 2);
-    ctx.fillRect(-5, -3, 10, 6);
-    ctx.restore();
-  }
-
-  // Central Winged Crest / Trident Shield Emblem matching the reference centerpiece
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.fillStyle = 'rgba(182, 123, 36, 0.85)';
-  ctx.strokeStyle = 'rgba(96, 56, 18, 0.82)';
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  ctx.moveTo(0, 44);
-  ctx.lineTo(-26, -8);
-  ctx.lineTo(-48, -22);
-  ctx.lineTo(-20, -24);
-  ctx.lineTo(0, -48);
-  ctx.lineTo(20, -24);
-  ctx.lineTo(48, -22);
-  ctx.lineTo(26, -8);
-  ctx.closePath();
-  ctx.fill();
-  ctx.stroke();
-
-  // Inner crown diamond
-  ctx.fillStyle = '#F5C451';
-  ctx.beginPath();
-  ctx.moveTo(0, 22);
-  ctx.lineTo(-12, -8);
-  ctx.lineTo(0, -28);
-  ctx.lineTo(12, -8);
-  ctx.closePath();
-  ctx.fill();
-  ctx.restore();
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = Math.min(8, maxAniso);
-  tex.needsUpdate = true;
-  return tex;
-}
-
-function createSandstoneWallTexture(maxAniso: number): THREE.CanvasTexture {
-  const size = 256;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-
-  ctx.fillStyle = '#C99F64';
-  ctx.fillRect(0, 0, size, size);
-
-  const rows = 8;
-  const rowH = size / rows;
-  const cols = 4;
-  const colW = size / cols;
-
-  for (let r = 0; r < rows; r += 1) {
-    const offset = (r % 2) * (colW * 0.5);
-    for (let c = -1; c <= cols; c += 1) {
-      const shade = ((r * 7 + c * 13) & 3) * 6 - 9;
-      ctx.fillStyle = `rgb(${201 + shade}, ${158 + shade}, ${99 + shade})`;
-      ctx.fillRect(c * colW + offset + 2, r * rowH + 2, colW - 4, rowH - 4);
-      ctx.strokeStyle = 'rgba(104, 66, 28, 0.45)';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(c * colW + offset + 1, r * rowH + 1, colW - 2, rowH - 2);
-    }
-  }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(10, 2);
-  tex.anisotropy = Math.min(4, maxAniso);
-  tex.needsUpdate = true;
-  return tex;
+  geo.computeVertexNormals();
+  return geo;
 }
 
 /**
@@ -224,38 +111,31 @@ function createBannerTexture(primaryHex: string, emblemHex: string, maxAniso: nu
 }
 
 /**
- * Bright sunlit daytime sky dome with soft horizon glow & stylized clouds matching reference Front/Top/Entrance views.
+ * Creates a vertical fluted shaft geometry approximating carved sandstone coliseum columns.
  */
-function createSunlitSkyTexture(): THREE.CanvasTexture {
-  const w = 512;
-  const h = 256;
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d')!;
-
-  const grad = ctx.createLinearGradient(0, 0, 0, h);
-  grad.addColorStop(0, '#2B6CB0');
-  grad.addColorStop(0.45, '#63B3ED');
-  grad.addColorStop(0.78, '#BFE2FA');
-  grad.addColorStop(1, '#F6DFB6');
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, w, h);
-
-  // Soft sunlit clouds
-  ctx.fillStyle = 'rgba(255, 255, 255, 0.45)';
-  for (let i = 0; i < 18; i += 1) {
-    const cx = ((i * 89) % w);
-    const cy = 62 + ((i * 29) % 72);
-    ctx.beginPath();
-    ctx.ellipse(cx, cy, 34 + (i % 3) * 14, 10 + (i % 2) * 5, 0, 0, Math.PI * 2);
-    ctx.fill();
+function buildFlutedColumnGeometry(topR: number, botR: number, height: number, flutes = 16): THREE.BufferGeometry {
+  const radialSegs = flutes * 2;
+  const geo = new THREE.CylinderGeometry(topR, botR, height, radialSegs, 3);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i += 1) {
+    const vx = pos.getX(i);
+    const vy = pos.getY(i);
+    const vz = pos.getZ(i);
+    // Keep top/bottom bands crisp while carving shallow vertical flutes along the shaft body
+    const ny = Math.abs(vy) / (height * 0.5);
+    if (ny < 0.88) {
+      const r = Math.hypot(vx, vz);
+      if (r > 0.01) {
+        const angle = Math.atan2(vz, vx);
+        const fluteDepth = Math.max(0, Math.cos(angle * flutes)) * 0.032 * (1 - ny * 0.35);
+        const scale = (r - fluteDepth) / r;
+        pos.setX(i, vx * scale);
+        pos.setZ(i, vz * scale);
+      }
+    }
   }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
+  geo.computeVertexNormals();
+  return geo;
 }
 
 export function buildColiseumEnvironment(
@@ -280,23 +160,22 @@ export function buildColiseumEnvironment(
     return item;
   };
 
-  // Bright sunlit daytime sky & warm golden haze matching the reference
-  const skyTex = track(createSunlitSkyTexture());
-  scene.background = skyTex;
-  scene.fog = new THREE.Fog('#EAD0A8', 36, 92);
+  const maxAniso = Math.min(perf.maxAnisotropy, renderer.capabilities.getMaxAnisotropy());
+  const pbrMaps = createArenaPbrMaps(perf.proceduralTexSize, maxAniso);
+  track(pbrMaps);
 
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  const roomEnv = new RoomEnvironment();
-  const envTarget = track(pmrem.fromScene(roomEnv, 0.04));
-  roomEnv.dispose();
+  // Sunlit outdoor sky backdrop, golden aerial depth haze, and matching outdoor PMREM IBL
+  scene.background = pbrMaps.sunSkyTexture;
+  scene.fog = new THREE.FogExp2('#E8C99B', 0.0112);
+
+  const envTarget = track(buildOutdoorColiseumEnvMap(renderer));
   scene.environment = envTarget.texture;
-  pmrem.dispose();
 
-  // Warm sunlight + crisp sky hemisphere lighting
-  const hemi = new THREE.HemisphereLight('#BEE3F8', '#9C6B3B', 1.1);
+  // Warm sunlit key + cool azure sky hemisphere + subtle bounce + crisp opposite rim backlight
+  const hemi = new THREE.HemisphereLight('#BEE3F8', '#9C6B3B', 1.05);
   scene.add(hemi);
 
-  const sunLight = new THREE.DirectionalLight('#FFE5B4', 2.6);
+  const sunLight = new THREE.DirectionalLight('#FFE5B4', 2.85);
   sunLight.position.set(18, 28, 16);
   if (perf.shadowsEnabled) {
     sunLight.castShadow = true;
@@ -309,106 +188,157 @@ export function buildColiseumEnvironment(
     sunLight.shadow.camera.top = d;
     sunLight.shadow.camera.bottom = -d;
     sunLight.shadow.bias = -0.0004;
-    sunLight.shadow.normalBias = 0.03;
+    sunLight.shadow.normalBias = 0.032;
   }
   scene.add(sunLight);
 
-  const warmBounce = new THREE.DirectionalLight('#FDBA74', 0.65);
+  const warmBounce = new THREE.DirectionalLight('#FDBA74', 0.58);
   warmBounce.position.set(-16, 12, -16);
   scene.add(warmBounce);
 
-  // Bounded 2 torch glow lights for entrance braziers (<= 3 point/dir lights for mobile FPS)
-  const northTorchLight = new THREE.PointLight('#FB923C', 2.8, 20, 1.6);
+  const rimBackLight = new THREE.DirectionalLight('#CFE8FF', 0.72);
+  rimBackLight.position.set(-15, 16, 18);
+  scene.add(rimBackLight);
+
+  // Bounded 2 torch glow lights for entrance braziers (<= 3 point lights including pooled combat light)
+  const northTorchLight = new THREE.PointLight('#FB923C', 3.1, 22, 1.6);
   northTorchLight.position.set(0, 3.6, -13.2);
   scene.add(northTorchLight);
 
-  const southTorchLight = new THREE.PointLight('#FB923C', 2.8, 20, 1.6);
+  const southTorchLight = new THREE.PointLight('#FB923C', 3.1, 22, 1.6);
   southTorchLight.position.set(0, 3.6, 13.2);
   scene.add(southTorchLight);
 
-  const maxAniso = Math.min(perf.maxAnisotropy, renderer.capabilities.getMaxAnisotropy());
-  const floorTex = track(createSandstoneFloorTexture(maxAniso));
-  const wallTex = track(createSandstoneWallTexture(maxAniso));
   const redBannerTex = track(createBannerTexture('#A61B1B', '#F5C451', maxAniso));
   const blueBannerTex = track(createBannerTexture('#1E40AF', '#F5C451', maxAniso));
 
   const group = new THREE.Group();
   scene.add(group);
 
-  // Shared PBR Materials
+  // Shared PBR Materials with micro-detail normal & roughness maps
   const sandstoneMat = track(
     new THREE.MeshStandardMaterial({
       color: '#D4A96C',
-      map: wallTex,
-      roughness: 0.85,
+      map: pbrMaps.wallAlbedo,
+      normalMap: pbrMaps.wallNormal,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: pbrMaps.wallRoughness,
+      roughness: 0.92,
       metalness: 0.05,
+      envMapIntensity: 0.72,
     }),
   );
   const darkSandstoneMat = track(
     new THREE.MeshStandardMaterial({
       color: '#9F7441',
-      roughness: 0.88,
-      metalness: 0.05,
+      normalMap: pbrMaps.stoneDetailNormal,
+      normalScale: new THREE.Vector2(0.65, 0.65),
+      roughnessMap: pbrMaps.stoneDetailRoughness,
+      roughness: 0.94,
+      metalness: 0.04,
+      envMapIntensity: 0.62,
     }),
   );
   const paleSandstoneMat = track(
     new THREE.MeshStandardMaterial({
       color: '#E7C997',
-      roughness: 0.78,
+      normalMap: pbrMaps.stoneDetailNormal,
+      normalScale: new THREE.Vector2(0.45, 0.45),
+      roughnessMap: pbrMaps.stoneDetailRoughness,
+      roughness: 0.84,
       metalness: 0.06,
+      envMapIntensity: 0.78,
     }),
   );
   const goldTrimMat = track(
     new THREE.MeshStandardMaterial({
-      color: '#DDA93E',
-      roughness: 0.34,
-      metalness: 0.82,
+      color: '#E0AB40',
+      roughness: 0.28,
+      metalness: 0.88,
+      envMapIntensity: 1.35,
     }),
   );
   const bronzeStatueMat = track(
     new THREE.MeshStandardMaterial({
       color: '#C79B52',
-      roughness: 0.42,
-      metalness: 0.65,
+      normalMap: pbrMaps.stoneDetailNormal,
+      normalScale: new THREE.Vector2(0.18, 0.18),
+      roughness: 0.36,
+      metalness: 0.78,
+      envMapIntensity: 1.25,
+    }),
+  );
+  const wroughtIronMat = track(
+    new THREE.MeshStandardMaterial({
+      color: '#2A2522',
+      roughness: 0.56,
+      metalness: 0.78,
+      envMapIntensity: 0.95,
     }),
   );
   const canopyRedMat = track(
     new THREE.MeshStandardMaterial({
       color: '#A61B21',
-      roughness: 0.72,
+      roughness: 0.78,
       metalness: 0.04,
       side: THREE.DoubleSide,
+      envMapIntensity: 0.55,
     }),
   );
   const redBannerMat = track(
     new THREE.MeshStandardMaterial({
       map: redBannerTex,
-      roughness: 0.68,
-      metalness: 0.05,
+      roughness: 0.74,
+      metalness: 0.06,
       side: THREE.DoubleSide,
+      envMapIntensity: 0.62,
     }),
   );
   const blueBannerMat = track(
     new THREE.MeshStandardMaterial({
       map: blueBannerTex,
-      roughness: 0.68,
-      metalness: 0.05,
+      roughness: 0.74,
+      metalness: 0.06,
       side: THREE.DoubleSide,
+      envMapIntensity: 0.62,
     }),
   );
   const timberMat = track(
     new THREE.MeshStandardMaterial({
-      color: '#5C3A21',
-      roughness: 0.85,
-      metalness: 0.08,
+      color: '#6E472A',
+      map: pbrMaps.woodAlbedo,
+      normalMap: pbrMaps.woodNormal,
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughness: 0.86,
+      metalness: 0.06,
+      envMapIntensity: 0.62,
     }),
   );
-  const flameMat = track(
+  const emberBedMat = track(
     new THREE.MeshStandardMaterial({
-      color: '#FEF08A',
+      color: '#451A03',
+      emissive: '#EA580C',
+      emissiveIntensity: 2.35,
+      roughness: 0.65,
+      metalness: 0.1,
+    }),
+  );
+  const outerFlameMat = track(
+    new THREE.MeshStandardMaterial({
+      color: '#FDBA74',
       emissive: '#F97316',
-      emissiveIntensity: 2.2,
+      emissiveIntensity: 2.4,
       roughness: 0.25,
+      transparent: true,
+      opacity: 0.88,
+    }),
+  );
+  const innerFlameMat = track(
+    new THREE.MeshStandardMaterial({
+      color: '#FEF9C3',
+      emissive: '#FACC15',
+      emissiveIntensity: 3.1,
+      roughness: 0.2,
     }),
   );
 
@@ -420,19 +350,23 @@ export function buildColiseumEnvironment(
   pitMesh.receiveShadow = perf.shadowsEnabled;
   group.add(pitMesh);
 
-  // 2. Large Circular Fighting Platform in Center (9.6m radius + concentric stone curb + winged crest)
+  // 2. Large Circular Fighting Platform in Center (9.6m radius + concentric stone curb + bronze ticks + winged crest)
   const fightingPlatformRadius = 9.6;
   const platformBodyGeo = track(
-    new THREE.CylinderGeometry(fightingPlatformRadius, fightingPlatformRadius + 0.45, 0.4, 48),
+    new THREE.CylinderGeometry(fightingPlatformRadius, fightingPlatformRadius + 0.45, 0.4, 56),
   );
   const platformFloorMat = track(
     new THREE.MeshStandardMaterial({
-      map: floorTex,
-      roughness: 0.74,
-      metalness: 0.08,
+      map: pbrMaps.floorAlbedo,
+      normalMap: pbrMaps.floorNormal,
+      normalScale: new THREE.Vector2(0.75, 0.75),
+      roughnessMap: pbrMaps.floorRoughness,
+      roughness: 0.88,
+      metalness: 0.1,
+      envMapIntensity: 0.78,
     }),
   );
-  const platformDiscGeo = track(new THREE.CircleGeometry(fightingPlatformRadius - 0.14, 48));
+  const platformDiscGeo = track(new THREE.CircleGeometry(fightingPlatformRadius - 0.14, 56));
 
   const platformBody = new THREE.Mesh(platformBodyGeo, darkSandstoneMat);
   platformBody.position.y = -0.21;
@@ -445,17 +379,36 @@ export function buildColiseumEnvironment(
   platformTop.receiveShadow = perf.shadowsEnabled;
   group.add(platformTop);
 
-  const curbGeo = track(new THREE.TorusGeometry(fightingPlatformRadius - 0.04, 0.2, 10, 64));
+  const curbGeo = track(new THREE.TorusGeometry(fightingPlatformRadius - 0.04, 0.2, 12, 64));
   const curbMesh = new THREE.Mesh(curbGeo, paleSandstoneMat);
   curbMesh.rotation.x = Math.PI / 2;
   curbMesh.position.y = 0.04;
+  curbMesh.receiveShadow = perf.shadowsEnabled;
   group.add(curbMesh);
 
-  const goldRingGeo = track(new THREE.TorusGeometry(fightingPlatformRadius - 0.46, 0.06, 8, 64));
+  const goldRingGeo = track(new THREE.TorusGeometry(fightingPlatformRadius - 0.46, 0.065, 10, 64));
   const goldRingMesh = new THREE.Mesh(goldRingGeo, goldTrimMat);
   goldRingMesh.rotation.x = Math.PI / 2;
-  goldRingMesh.position.y = 0.025;
+  goldRingMesh.position.y = 0.028;
   group.add(goldRingMesh);
+
+  // Bronze inlay medallion studs along the fighting ring curb
+  const dummy = new THREE.Object3D();
+  const curbTickGeo = track(new THREE.BoxGeometry(0.16, 0.08, 0.34));
+  const curbTickCount = 32;
+  const curbTickInst = new THREE.InstancedMesh(curbTickGeo, bronzeStatueMat, curbTickCount);
+  for (let i = 0; i < curbTickCount; i += 1) {
+    const a = (i / curbTickCount) * Math.PI * 2;
+    const r = fightingPlatformRadius - 0.05;
+    dummy.position.set(Math.cos(a) * r, 0.21, Math.sin(a) * r);
+    dummy.rotation.set(0, -a + Math.PI / 2, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    curbTickInst.setMatrixAt(i, dummy.matrix);
+  }
+  curbTickInst.instanceMatrix.needsUpdate = true;
+  curbTickInst.computeBoundingSphere();
+  group.add(curbTickInst);
 
   // 3. Multi-level Stepped Spectator Stands (3 tiers)
   const standTiers = [
@@ -480,13 +433,18 @@ export function buildColiseumEnvironment(
   });
 
   // 4. Massive Surrounding Outer Coliseum Wall + Upper Arcade Battlements
-  const outerShellGeo = track(new THREE.CylinderGeometry(24.6, 25.5, 13.0, 48, 1, true));
+  const outerShellGeo = track(new THREE.CylinderGeometry(24.6, 25.5, 13.0, 56, 1, true));
   const outerShellMat = track(
     new THREE.MeshStandardMaterial({
       color: '#C79B5F',
-      map: wallTex,
-      roughness: 0.88,
+      map: pbrMaps.wallAlbedo,
+      normalMap: pbrMaps.wallNormal,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: pbrMaps.wallRoughness,
+      roughness: 0.94,
+      metalness: 0.04,
       side: THREE.DoubleSide,
+      envMapIntensity: 0.68,
     }),
   );
   const outerShell = new THREE.Mesh(outerShellGeo, outerShellMat);
@@ -499,17 +457,21 @@ export function buildColiseumEnvironment(
   upperCornice.position.y = 12.6;
   group.add(upperCornice);
 
-  // 5. Tall Sandstone Columns + Upper Arcade Pillars (InstancedMesh)
-  const dummy = new THREE.Object3D();
-  const colShaftGeo = track(new THREE.CylinderGeometry(0.45, 0.54, 7.6, 12));
-  const colPlinthGeo = track(new THREE.BoxGeometry(1.45, 0.85, 1.45));
-  const colCapGeo = track(new THREE.BoxGeometry(1.32, 0.5, 1.32));
+  // 5. Fluted Sandstone Columns + Beveled Base Rings + Capitals + Upper Arcade Lintels (InstancedMesh)
+  const colShaftGeo = track(buildFlutedColumnGeometry(0.45, 0.55, 7.5, 14));
+  const colPlinthGeo = track(new THREE.BoxGeometry(1.52, 0.82, 1.52));
+  const colBaseRingGeo = track(new THREE.CylinderGeometry(0.64, 0.72, 0.28, 14));
+  const colCapGeo = track(new THREE.BoxGeometry(1.42, 0.36, 1.42));
+  const colLotusCapGeo = track(new THREE.CylinderGeometry(0.72, 0.46, 0.38, 12));
 
   const maxCol = 22;
   const colInst = new THREE.InstancedMesh(colShaftGeo, paleSandstoneMat, maxCol);
   const colPlinthInst = new THREE.InstancedMesh(colPlinthGeo, sandstoneMat, maxCol);
+  const colBaseRingInst = new THREE.InstancedMesh(colBaseRingGeo, darkSandstoneMat, maxCol);
+  const colLotusCapInst = new THREE.InstancedMesh(colLotusCapGeo, paleSandstoneMat, maxCol);
   const colCapInst = new THREE.InstancedMesh(colCapGeo, goldTrimMat, maxCol);
   colInst.castShadow = perf.shadowsEnabled;
+  colInst.receiveShadow = perf.shadowsEnabled;
 
   let pIdx = 0;
   for (let i = 0; i < 24 && pIdx < maxCol; i += 1) {
@@ -520,67 +482,104 @@ export function buildColiseumEnvironment(
     const x = Math.cos(angle) * radius;
     const z = Math.sin(angle) * radius;
 
-    dummy.position.set(x, 0.2, z);
+    dummy.position.set(x, 0.18, z);
     dummy.rotation.set(0, -angle, 0);
     dummy.scale.set(1, 1, 1);
     dummy.updateMatrix();
     colPlinthInst.setMatrixAt(pIdx, dummy.matrix);
 
-    dummy.position.set(x, 4.1, z);
+    dummy.position.set(x, 0.72, z);
+    dummy.updateMatrix();
+    colBaseRingInst.setMatrixAt(pIdx, dummy.matrix);
+
+    dummy.position.set(x, 4.18, z);
     dummy.updateMatrix();
     colInst.setMatrixAt(pIdx, dummy.matrix);
 
-    dummy.position.set(x, 8.05, z);
+    dummy.position.set(x, 7.98, z);
+    dummy.updateMatrix();
+    colLotusCapInst.setMatrixAt(pIdx, dummy.matrix);
+
+    dummy.position.set(x, 8.26, z);
     dummy.updateMatrix();
     colCapInst.setMatrixAt(pIdx, dummy.matrix);
     pIdx += 1;
   }
-  colInst.count = pIdx;
-  colPlinthInst.count = pIdx;
-  colCapInst.count = pIdx;
-  colInst.instanceMatrix.needsUpdate = true;
-  colPlinthInst.instanceMatrix.needsUpdate = true;
-  colCapInst.instanceMatrix.needsUpdate = true;
-  colInst.computeBoundingSphere();
-  colPlinthInst.computeBoundingSphere();
-  colCapInst.computeBoundingSphere();
-  group.add(colPlinthInst, colInst, colCapInst);
+  [colInst, colPlinthInst, colBaseRingInst, colLotusCapInst, colCapInst].forEach((inst) => {
+    inst.count = pIdx;
+    inst.instanceMatrix.needsUpdate = true;
+    inst.computeBoundingSphere();
+  });
+  group.add(colPlinthInst, colBaseRingInst, colInst, colLotusCapInst, colCapInst);
 
-  // Foreground Iconic Massive Coliseum Twin Pillars framing the Front View + wooden cage gates
+  // Foreground Iconic Massive Fluted Coliseum Twin Pillars framing the Front View + detailed wooden cage gates
   const createForegroundGrandPillar = (x: number, z: number) => {
     const pg = new THREE.Group();
     pg.position.set(x, 0, z);
-    const base = new THREE.Mesh(track(new THREE.BoxGeometry(2.1, 1.5, 2.1)), sandstoneMat);
+    const base = new THREE.Mesh(track(new THREE.BoxGeometry(2.15, 1.45, 2.15)), sandstoneMat);
     base.position.y = 0.55;
-    const shaft = new THREE.Mesh(track(new THREE.CylinderGeometry(0.64, 0.74, 9.2, 14)), paleSandstoneMat);
-    shaft.position.y = 5.4;
+    const baseMolding = new THREE.Mesh(track(new THREE.CylinderGeometry(0.88, 1.0, 0.42, 16)), darkSandstoneMat);
+    baseMolding.position.y = 1.45;
+    const shaft = new THREE.Mesh(track(buildFlutedColumnGeometry(0.64, 0.75, 8.8, 16)), paleSandstoneMat);
+    shaft.position.y = 5.6;
     shaft.castShadow = perf.shadowsEnabled;
-    const cap = new THREE.Mesh(track(new THREE.BoxGeometry(1.85, 0.75, 1.85)), goldTrimMat);
-    cap.position.y = 10.2;
+    shaft.receiveShadow = perf.shadowsEnabled;
+    const lotusCap = new THREE.Mesh(track(new THREE.CylinderGeometry(1.02, 0.66, 0.5, 14)), paleSandstoneMat);
+    lotusCap.position.y = 10.0;
+    const cap = new THREE.Mesh(track(new THREE.BoxGeometry(1.92, 0.55, 1.92)), goldTrimMat);
+    cap.position.y = 10.42;
 
-    // Wooden cage gate beside pillar base matching reference Front View left/right walls
-    const gateFrame = new THREE.Mesh(track(new THREE.BoxGeometry(2.2, 2.5, 0.22)), timberMat);
-    gateFrame.position.set(x < 0 ? 1.8 : -1.8, 1.15, -0.4);
-    pg.add(base, shaft, cap, gateFrame);
+    // Detailed timber gate with iron bars flanking pillar base
+    const gateDir = x < 0 ? 1.85 : -1.85;
+    const gateFrame = new THREE.Mesh(track(new THREE.BoxGeometry(2.25, 2.55, 0.24)), timberMat);
+    gateFrame.position.set(gateDir, 1.15, -0.4);
+    for (let b = -2; b <= 2; b += 1) {
+      const bar = new THREE.Mesh(track(new THREE.CylinderGeometry(0.045, 0.045, 2.2, 6)), wroughtIronMat);
+      bar.position.set(gateDir + b * 0.36, 1.15, -0.25);
+      pg.add(bar);
+    }
+    const crossBar = new THREE.Mesh(track(new THREE.BoxGeometry(2.15, 0.14, 0.32)), wroughtIronMat);
+    crossBar.position.set(gateDir, 1.68, -0.34);
+    pg.add(base, baseMolding, shaft, lotusCap, cap, gateFrame, crossBar);
     return pg;
   };
   group.add(createForegroundGrandPillar(-7.6, 11.4), createForegroundGrandPillar(7.6, 11.4));
 
-  // Upper Colonnade Rim Pillars (28 arches framing the red canopy)
+  // Upper Colonnade Rim Pillars + Stone Arch Lintels framing the red canopy
   const upperRimCount = 28;
-  const upperColGeo = track(new THREE.CylinderGeometry(0.36, 0.42, 6.2, 10));
+  const upperColGeo = track(buildFlutedColumnGeometry(0.36, 0.43, 6.2, 10));
   const upperColInst = new THREE.InstancedMesh(upperColGeo, sandstoneMat, upperRimCount);
+  const upperArchGeo = track(new THREE.TorusGeometry(2.58, 0.24, 6, 14, Math.PI));
+  const upperArchInst = new THREE.InstancedMesh(upperArchGeo, paleSandstoneMat, upperRimCount);
+  const merlonGeo = track(new THREE.BoxGeometry(1.15, 0.72, 0.7));
+  const merlonInst = new THREE.InstancedMesh(merlonGeo, sandstoneMat, upperRimCount);
+
   for (let i = 0; i < upperRimCount; i += 1) {
     const angle = (i / upperRimCount) * Math.PI * 2;
+    const midAngle = ((i + 0.5) / upperRimCount) * Math.PI * 2;
     dummy.position.set(Math.cos(angle) * 23.1, 9.3, Math.sin(angle) * 23.1);
     dummy.rotation.set(0, -angle, 0);
     dummy.scale.set(1, 1, 1);
     dummy.updateMatrix();
     upperColInst.setMatrixAt(i, dummy.matrix);
+
+    dummy.position.set(Math.cos(midAngle) * 23.0, 9.95, Math.sin(midAngle) * 23.0);
+    dummy.rotation.set(0, -midAngle + Math.PI / 2, 0);
+    dummy.scale.set(1, 0.65, 1);
+    dummy.updateMatrix();
+    upperArchInst.setMatrixAt(i, dummy.matrix);
+
+    dummy.position.set(Math.cos(angle) * 24.1, 12.95, Math.sin(angle) * 24.1);
+    dummy.rotation.set(0, -angle + Math.PI / 2, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    merlonInst.setMatrixAt(i, dummy.matrix);
   }
-  upperColInst.instanceMatrix.needsUpdate = true;
-  upperColInst.computeBoundingSphere();
-  group.add(upperColInst);
+  [upperColInst, upperArchInst, merlonInst].forEach((inst) => {
+    inst.instanceMatrix.needsUpdate = true;
+    inst.computeBoundingSphere();
+  });
+  group.add(upperColInst, upperArchInst, merlonInst);
 
   // 6. Red Fabric Canopy Covering the Upper Arena (Segmented Velarium Panels + Golden Rib Trim)
   const canopyPoints = [
@@ -638,26 +637,87 @@ export function buildColiseumEnvironment(
   blueBannersInst.computeBoundingSphere();
   group.add(redBannersInst, blueBannersInst);
 
-  // 8. Colossal Guardian Statues + Monumental Stone Entrances (Matching Reference Front & Entrance Views)
+  // 8. Multi-Part Sculpted Guardian Statues + Monumental Stone Entrances
   const buildGuardianStatue = (scaleFactor: number) => {
     const st = new THREE.Group();
-    const plinth = new THREE.Mesh(track(new THREE.BoxGeometry(1.8, 1.5, 1.8)), sandstoneMat);
-    plinth.position.y = 0.75;
-    const legs = new THREE.Mesh(track(new THREE.CylinderGeometry(0.42, 0.5, 1.8, 10)), bronzeStatueMat);
-    legs.position.y = 2.4;
-    const torso = new THREE.Mesh(track(new THREE.CylinderGeometry(0.62, 0.45, 1.65, 10)), bronzeStatueMat);
-    torso.position.y = 4.05;
-    const head = new THREE.Mesh(track(new THREE.SphereGeometry(0.36, 10, 10)), bronzeStatueMat);
+    const plinthBase = new THREE.Mesh(track(new THREE.BoxGeometry(2.15, 0.48, 2.15)), darkSandstoneMat);
+    plinthBase.position.y = 0.24;
+    const plinth = new THREE.Mesh(track(new THREE.BoxGeometry(1.78, 1.05, 1.78)), sandstoneMat);
+    plinth.position.y = 0.98;
+    const plinthCap = new THREE.Mesh(track(new THREE.BoxGeometry(1.98, 0.18, 1.98)), goldTrimMat);
+    plinthCap.position.y = 1.56;
+
+    // Armored greaves & waist battle skirt
+    const legL = new THREE.Mesh(track(new THREE.CylinderGeometry(0.2, 0.17, 1.55, 10)), bronzeStatueMat);
+    legL.position.set(-0.24, 2.38, 0);
+    const legR = new THREE.Mesh(track(new THREE.CylinderGeometry(0.2, 0.17, 1.55, 10)), bronzeStatueMat);
+    legR.position.set(0.24, 2.38, 0);
+    const skirt = new THREE.Mesh(track(new THREE.CylinderGeometry(0.46, 0.62, 0.72, 10)), bronzeStatueMat);
+    skirt.position.y = 3.12;
+    const belt = new THREE.Mesh(track(new THREE.TorusGeometry(0.46, 0.06, 8, 16)), goldTrimMat);
+    belt.rotation.x = Math.PI / 2;
+    belt.position.y = 3.46;
+
+    // Sculpted cuirass torso & pauldrons
+    const torso = new THREE.Mesh(track(new THREE.CylinderGeometry(0.62, 0.44, 1.38, 12)), bronzeStatueMat);
+    torso.position.y = 4.16;
+    const chestPlate = new THREE.Mesh(track(new THREE.BoxGeometry(0.92, 0.72, 0.34)), goldTrimMat);
+    chestPlate.position.set(0, 4.26, 0.32);
+    const pauldronL = new THREE.Mesh(track(new THREE.SphereGeometry(0.32, 10, 8)), goldTrimMat);
+    pauldronL.position.set(-0.68, 4.58, 0);
+    pauldronL.scale.set(1.0, 0.78, 1.1);
+    const pauldronR = new THREE.Mesh(track(new THREE.SphereGeometry(0.32, 10, 8)), goldTrimMat);
+    pauldronR.position.set(0.68, 4.58, 0);
+    pauldronR.scale.set(1.0, 0.78, 1.1);
+
+    // Crested helm
+    const head = new THREE.Mesh(track(new THREE.SphereGeometry(0.34, 12, 12)), bronzeStatueMat);
     head.position.y = 5.2;
-    const crest = new THREE.Mesh(track(new THREE.ConeGeometry(0.32, 0.75, 6)), goldTrimMat);
-    crest.position.y = 5.75;
-    const armL = new THREE.Mesh(track(new THREE.BoxGeometry(0.28, 1.4, 0.28)), bronzeStatueMat);
-    armL.position.set(-0.78, 3.85, 0.12);
-    armL.rotation.z = 0.18;
-    const armR = new THREE.Mesh(track(new THREE.BoxGeometry(0.28, 1.4, 0.28)), bronzeStatueMat);
-    armR.position.set(0.78, 3.85, 0.12);
+    const crestBase = new THREE.Mesh(track(new THREE.CylinderGeometry(0.36, 0.36, 0.14, 12)), goldTrimMat);
+    crestBase.position.y = 5.44;
+    const crest = new THREE.Mesh(track(new THREE.ConeGeometry(0.26, 0.85, 8)), goldTrimMat);
+    crest.position.y = 5.88;
+
+    // Arms + round bronze shield (left) + bronze spear (right)
+    const armL = new THREE.Mesh(track(new THREE.CylinderGeometry(0.15, 0.13, 1.25, 8)), bronzeStatueMat);
+    armL.position.set(-0.78, 3.92, 0.14);
+    armL.rotation.z = 0.22;
+    const shield = new THREE.Mesh(track(new THREE.CylinderGeometry(0.62, 0.62, 0.1, 16)), bronzeStatueMat);
+    shield.rotation.x = Math.PI / 2;
+    shield.position.set(-0.92, 3.55, 0.36);
+    const shieldBoss = new THREE.Mesh(track(new THREE.SphereGeometry(0.18, 10, 8)), goldTrimMat);
+    shieldBoss.position.set(-0.92, 3.55, 0.44);
+
+    const armR = new THREE.Mesh(track(new THREE.CylinderGeometry(0.15, 0.13, 1.25, 8)), bronzeStatueMat);
+    armR.position.set(0.78, 3.92, 0.14);
     armR.rotation.z = -0.18;
-    st.add(plinth, legs, torso, head, crest, armL, armR);
+    const spearShaft = new THREE.Mesh(track(new THREE.CylinderGeometry(0.05, 0.05, 4.9, 8)), timberMat);
+    spearShaft.position.set(0.96, 4.1, 0.22);
+    const spearTip = new THREE.Mesh(track(new THREE.ConeGeometry(0.12, 0.56, 6)), goldTrimMat);
+    spearTip.position.set(0.96, 6.72, 0.22);
+
+    st.add(
+      plinthBase,
+      plinth,
+      plinthCap,
+      legL,
+      legR,
+      skirt,
+      belt,
+      torso,
+      chestPlate,
+      pauldronL,
+      pauldronR,
+      head,
+      crestBase,
+      crest,
+      armL,
+      shield,
+      shieldBoss,
+      armR,
+      spearShaft,
+      spearTip,
+    );
     st.scale.setScalar(scaleFactor);
     return st;
   };
@@ -739,43 +799,151 @@ export function buildColiseumEnvironment(
   crowdInst.computeBoundingSphere();
   group.add(crowdInst);
 
-  // 10. Stone Brazier Bowls on Carved Pedestals with Flames around the Ring (InstancedMesh)
+  // 10. Carved Octagonal Braziers, Wrought-Iron Bowls, Ember Beds & Dual-Layer Flames
   const torchPositions: Array<[number, number, number]> = [];
   for (let i = 0; i < 8; i += 1) {
     const angle = (i / 8) * Math.PI * 2 + Math.PI / 8;
     const r = 10.95;
     torchPositions.push([Math.cos(angle) * r, 0, Math.sin(angle) * r]);
   }
-  const brazierPedestalGeo = track(new THREE.BoxGeometry(1.15, 1.35, 1.15));
-  const brazierBowlGeo = track(new THREE.CylinderGeometry(0.68, 0.34, 0.48, 12));
-  const flameGeo = track(new THREE.ConeGeometry(0.38, 0.92, 8));
+  const brazierPedestalGeo = track(new THREE.CylinderGeometry(0.56, 0.68, 1.28, 8));
+  const brazierTrimGeo = track(new THREE.CylinderGeometry(0.62, 0.6, 0.14, 8));
+  const brazierBowlGeo = track(new THREE.CylinderGeometry(0.72, 0.34, 0.44, 12));
+  const emberBedGeo = track(new THREE.CylinderGeometry(0.56, 0.48, 0.1, 10));
+  const outerFlameGeo = track(new THREE.ConeGeometry(0.42, 0.96, 8));
+  const innerFlameGeo = track(new THREE.ConeGeometry(0.23, 0.64, 7));
 
   const postInst = new THREE.InstancedMesh(brazierPedestalGeo, sandstoneMat, torchPositions.length);
-  const bowlInst = new THREE.InstancedMesh(brazierBowlGeo, goldTrimMat, torchPositions.length);
-  const flameInst = new THREE.InstancedMesh(flameGeo, flameMat, torchPositions.length);
+  const postTrimInst = new THREE.InstancedMesh(brazierTrimGeo, goldTrimMat, torchPositions.length);
+  const bowlInst = new THREE.InstancedMesh(brazierBowlGeo, wroughtIronMat, torchPositions.length);
+  const emberInst = new THREE.InstancedMesh(emberBedGeo, emberBedMat, torchPositions.length);
+  const flameInst = new THREE.InstancedMesh(outerFlameGeo, outerFlameMat, torchPositions.length);
+  const innerFlameInst = new THREE.InstancedMesh(innerFlameGeo, innerFlameMat, torchPositions.length);
 
   torchPositions.forEach(([x, , z], idx) => {
-    dummy.position.set(x, 0.55, z);
-    dummy.rotation.set(0, Math.atan2(x, z), 0);
+    const yaw = Math.atan2(x, z);
+    dummy.position.set(x, 0.56, z);
+    dummy.rotation.set(0, yaw, 0);
     dummy.scale.set(1, 1, 1);
     dummy.updateMatrix();
     postInst.setMatrixAt(idx, dummy.matrix);
 
-    dummy.position.set(x, 1.42, z);
+    dummy.position.set(x, 1.22, z);
+    dummy.updateMatrix();
+    postTrimInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(x, 1.48, z);
     dummy.updateMatrix();
     bowlInst.setMatrixAt(idx, dummy.matrix);
 
-    dummy.position.set(x, 2.02, z);
+    dummy.position.set(x, 1.66, z);
+    dummy.updateMatrix();
+    emberInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(x, 2.08, z);
     dummy.updateMatrix();
     flameInst.setMatrixAt(idx, dummy.matrix);
+
+    dummy.position.set(x, 1.98, z);
+    dummy.updateMatrix();
+    innerFlameInst.setMatrixAt(idx, dummy.matrix);
   });
-  postInst.instanceMatrix.needsUpdate = true;
-  bowlInst.instanceMatrix.needsUpdate = true;
-  flameInst.instanceMatrix.needsUpdate = true;
-  postInst.computeBoundingSphere();
-  bowlInst.computeBoundingSphere();
-  flameInst.computeBoundingSphere();
-  group.add(postInst, bowlInst, flameInst);
+  [postInst, postTrimInst, bowlInst, emberInst, flameInst, innerFlameInst].forEach((inst) => {
+    inst.instanceMatrix.needsUpdate = true;
+    inst.computeBoundingSphere();
+  });
+  group.add(postInst, postTrimInst, bowlInst, emberInst, flameInst, innerFlameInst);
+
+  // 10b. Weathered Sandstone Boulder Clusters strictly outside combat zone (r >= 10.2m)
+  const rockCount = perf.qualityTier === 'desktop-high' ? 28 : 16;
+  const rockGeo = track(buildWeatheredRockGeometry(0.46));
+  const rockInst = new THREE.InstancedMesh(rockGeo, darkSandstoneMat, rockCount);
+  for (let i = 0; i < rockCount; i += 1) {
+    const angle = (i / rockCount) * Math.PI * 2 + ((i * 37) % 13) * 0.04;
+    // Keep boulders between r=10.25 and r=13.05 and well clear of North/South entrance centerlines
+    const sinA = Math.sin(angle);
+    const cosA = Math.cos(angle);
+    let r = 10.3 + ((i * 19) % 7) * 0.38;
+    if (Math.abs(sinA) > 0.88 && Math.abs(cosA) < 0.48) {
+      r = 12.1 + (i % 3) * 0.32;
+    }
+    const sx = 0.55 + ((i * 13) % 9) * 0.11;
+    const sy = 0.42 + ((i * 7) % 7) * 0.09;
+    const sz = 0.58 + ((i * 17) % 8) * 0.11;
+    dummy.position.set(cosA * r, -0.32 + sy * 0.14, sinA * r);
+    dummy.rotation.set(((i * 5) % 4) * 0.12, angle + i * 0.9, ((i * 3) % 4) * 0.09);
+    dummy.scale.set(sx, sy, sz);
+    dummy.updateMatrix();
+    rockInst.setMatrixAt(i, dummy.matrix);
+  }
+  rockInst.instanceMatrix.needsUpdate = true;
+  rockInst.computeBoundingSphere();
+  rockInst.receiveShadow = perf.shadowsEnabled;
+  group.add(rockInst);
+
+  // 10c. Subtle Volumetric Sun God-Ray Shafts (additive Fresnel-faded, gated by perf.enableGodRays)
+  let godRayUniforms: {uOpacity: {value: number}; uTime: {value: number}} | null = null;
+  const godRayGroup = new THREE.Group();
+  godRayGroup.name = 'arena_god_rays';
+  if (perf.enableGodRays) {
+    godRayUniforms = {
+      uOpacity: {value: 0.095},
+      uTime: {value: 0},
+    };
+    const godRayMat = track(
+      new THREE.ShaderMaterial({
+        uniforms: godRayUniforms,
+        vertexShader: `
+          varying vec2 vUv;
+          varying float vViewFade;
+          void main() {
+            vUv = uv;
+            vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+            vec3 viewDir = normalize(-mvPos.xyz);
+            vec3 nrm = normalize(normalMatrix * normal);
+            vViewFade = abs(dot(nrm, viewDir));
+            gl_Position = projectionMatrix * mvPos;
+          }
+        `,
+        fragmentShader: `
+          uniform float uOpacity;
+          uniform float uTime;
+          varying vec2 vUv;
+          varying float vViewFade;
+          void main() {
+            float edgeX = sin(vUv.x * 3.14159265);
+            edgeX = pow(max(0.0, edgeX), 1.85);
+            float vertFade = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.12, vUv.y);
+            float shimmer = 0.88 + 0.12 * sin(vUv.x * 12.0 + uTime * 0.45);
+            float alpha = edgeX * vertFade * shimmer * vViewFade * uOpacity;
+            vec3 warmRay = mix(vec3(1.0, 0.86, 0.56), vec3(1.0, 0.96, 0.84), vUv.y);
+            gl_FragColor = vec4(warmRay, alpha);
+          }
+        `,
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+      }),
+    );
+
+    const rayGeo = track(new THREE.PlaneGeometry(5.6, 17.5));
+    const rayConfigs = [
+      {x: 3.4, y: 7.4, z: 1.6, ry: -0.45, rz: 0.34, s: 1.0},
+      {x: -1.8, y: 7.8, z: -2.4, ry: 0.22, rz: 0.36, s: 1.15},
+      {x: 6.2, y: 7.2, z: -3.2, ry: -0.82, rz: 0.32, s: 0.92},
+      {x: -5.4, y: 7.2, z: 3.4, ry: 0.64, rz: 0.33, s: 0.88},
+    ];
+    rayConfigs.forEach((rc) => {
+      const m = new THREE.Mesh(rayGeo, godRayMat);
+      m.position.set(rc.x, rc.y, rc.z);
+      m.rotation.set(0, rc.ry, rc.rz);
+      m.scale.setScalar(rc.s);
+      m.renderOrder = 2;
+      godRayGroup.add(m);
+    });
+    group.add(godRayGroup);
+  }
 
   // 11. Smooth Damped Camera Controller (Third-Person Chase + First-Person Eye-Level + Arena Presets)
   const cameraTargets: Record<ArenaCameraPreset, {pos: THREE.Vector3; look: THREE.Vector3}> = {
@@ -790,7 +958,7 @@ export function buildColiseumEnvironment(
   };
 
   let transitioning = false;
-  let cameraMode: 'preset' | 'chase' | 'firstPerson' = 'preset';
+  let cameraMode: 'preset' | 'chase' | 'firstPerson' | 'finish' = 'preset';
   const desiredCamPos = new THREE.Vector3().copy(cameraTargets.front.pos);
   const desiredLookAt = new THREE.Vector3().copy(cameraTargets.front.look);
   const chaseDirScratch = new THREE.Vector3();
@@ -917,8 +1085,43 @@ export function buildColiseumEnvironment(
     }
   };
 
+  const frameFightEnd = (defeatedPos: THREE.Vector3, victorPos: THREE.Vector3) => {
+    cameraMode = 'finish';
+    controls.enabled = true;
+    const focusX = defeatedPos.x * 0.65 + victorPos.x * 0.35;
+    const focusZ = defeatedPos.z * 0.65 + victorPos.z * 0.35;
+    const dx = victorPos.x - defeatedPos.x;
+    const dz = victorPos.z - defeatedPos.z;
+    const sep = Math.hypot(dx, dz);
+    let perpX = 0;
+    let perpZ = 1;
+    if (sep > 0.05) {
+      perpX = -dz / sep;
+      perpZ = dx / sep;
+      // Pick the side closer to arena center so camera stays cleanly inside sandstone colonnade pillars
+      const candAR = Math.hypot(focusX + perpX * 5.8, focusZ + perpZ * 5.8);
+      const candBR = Math.hypot(focusX - perpX * 5.8, focusZ - perpZ * 5.8);
+      if (candBR < candAR) {
+        perpX = -perpX;
+        perpZ = -perpZ;
+      }
+    }
+    const camDist = THREE.MathUtils.clamp(5.6 + sep * 0.22, 5.6, 7.8);
+    let camX = focusX + perpX * camDist + (defeatedPos.x - victorPos.x) * 0.14;
+    let camZ = focusZ + perpZ * camDist + (defeatedPos.z - victorPos.z) * 0.14;
+    const maxSafeR = fightingPlatformRadius - 1.1;
+    const r = Math.hypot(camX, camZ);
+    if (r > maxSafeR && r > 0) {
+      camX = (camX / r) * maxSafeR;
+      camZ = (camZ / r) * maxSafeR;
+    }
+    desiredCamPos.set(camX, 2.75, camZ);
+    desiredLookAt.set(focusX, 0.72, focusZ);
+    transitioning = true;
+  };
+
   const cancelPresetTransition = () => {
-    if (cameraMode !== 'preset') return;
+    if (cameraMode !== 'preset' && cameraMode !== 'finish') return;
     transitioning = false;
   };
 
@@ -1028,16 +1231,37 @@ export function buildColiseumEnvironment(
       for (let i = 0; i < torchPositions.length; i += 1) {
         const [x, , z] = torchPositions[i];
         const pulse = 0.88 + Math.sin(elapsedSec * 9.5 + i * 1.37) * 0.18;
-        dummy.position.set(x, 1.98 + (pulse - 1) * 0.25, z);
-        dummy.rotation.set(0, elapsedSec * 1.4 + i, 0);
+        const innerPulse = 0.9 + Math.cos(elapsedSec * 12.2 + i * 1.91) * 0.2;
+
+        dummy.position.set(x, 2.04 + (pulse - 1) * 0.24, z);
+        dummy.rotation.set(Math.sin(elapsedSec * 5 + i) * 0.06, elapsedSec * 1.4 + i, 0);
         dummy.scale.set(0.95, pulse * 1.15, 0.95);
         dummy.updateMatrix();
         flameInst.setMatrixAt(i, dummy.matrix);
+
+        dummy.position.set(x, 1.94 + (innerPulse - 1) * 0.16, z);
+        dummy.rotation.set(0, -elapsedSec * 2.1 + i * 0.7, Math.cos(elapsedSec * 6.5 + i) * 0.05);
+        dummy.scale.set(0.9, innerPulse * 1.08, 0.9);
+        dummy.updateMatrix();
+        innerFlameInst.setMatrixAt(i, dummy.matrix);
       }
       flameInst.instanceMatrix.needsUpdate = true;
+      innerFlameInst.instanceMatrix.needsUpdate = true;
 
-      northTorchLight.intensity = 2.6 + Math.sin(elapsedSec * 8.1) * 0.4;
-      southTorchLight.intensity = 2.6 + Math.cos(elapsedSec * 7.6) * 0.4;
+      northTorchLight.intensity = 2.9 + Math.sin(elapsedSec * 8.1) * 0.45;
+      southTorchLight.intensity = 2.9 + Math.cos(elapsedSec * 7.6) * 0.45;
+    }
+
+    if (godRayUniforms) {
+      godRayUniforms.uTime.value = elapsedSec;
+      const targetOpacity = cameraMode === 'firstPerson' ? 0.0 : 0.095;
+      godRayUniforms.uOpacity.value = THREE.MathUtils.damp(
+        godRayUniforms.uOpacity.value,
+        targetOpacity,
+        8.0,
+        safeDt,
+      );
+      godRayGroup.visible = godRayUniforms.uOpacity.value > 0.004;
     }
 
     const heroEyeTarget = options?.heroEyeHeight ?? 1.88;
@@ -1159,17 +1383,26 @@ export function buildColiseumEnvironment(
   };
 
   const dispose = () => {
+    curbTickInst.dispose();
     colInst.dispose();
     colPlinthInst.dispose();
+    colBaseRingInst.dispose();
+    colLotusCapInst.dispose();
     colCapInst.dispose();
     upperColInst.dispose();
+    upperArchInst.dispose();
+    merlonInst.dispose();
     flapInst.dispose();
     redBannersInst.dispose();
     blueBannersInst.dispose();
     crowdInst.dispose();
     postInst.dispose();
+    postTrimInst.dispose();
     bowlInst.dispose();
+    emberInst.dispose();
     flameInst.dispose();
+    innerFlameInst.dispose();
+    rockInst.dispose();
     if (sunLight.shadow.map) {
       sunLight.shadow.map.dispose();
     }
@@ -1185,6 +1418,8 @@ export function buildColiseumEnvironment(
   return {
     group,
     fightingPlatformRadius,
+    pbrMaps,
+    brazierPositions: torchPositions,
     cameraTargets,
     setCameraPreset,
     cancelPresetTransition,
@@ -1196,6 +1431,7 @@ export function buildColiseumEnvironment(
       dist: targetChaseDist,
     }),
     resetChaseOrbit,
+    frameFightEnd,
     setAbilityCameraKick,
     isChaseActive: () => cameraMode === 'chase',
     isFirstPersonActive: () => cameraMode === 'firstPerson',

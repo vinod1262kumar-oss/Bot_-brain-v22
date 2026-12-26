@@ -4,16 +4,18 @@
  */
 
 import * as THREE from 'three';
+import {buildSharedMixamoDefeatClip, SHARED_DEFEAT_DURATION_SEC} from './sharedDefeatAnim';
 
 /**
- * Metadata distinguishing temporary procedural Mixamo-bone test clips
- * from genuinely imported GLB clips.
+ * Metadata distinguishing temporary procedural Mixamo-bone clips
+ * from genuinely imported GLB clips (Walk / Run).
  */
 export interface ProceduralClipSpec {
   state:
     | 'idle'
     | 'intro'
     | 'jump'
+    | 'landing'
     | 'attack_basic'
     | 'attack_super'
     | 'defend'
@@ -32,9 +34,10 @@ export const BHIMA_PROCEDURAL_CLIP_SPECS: Record<ProceduralClipSpec['state'], Pr
   idle: {state: 'idle', duration: 2.6, loop: true, isSuperpowerVfx: false},
   intro: {state: 'intro', duration: 1.15, loop: false, isSuperpowerVfx: false},
   jump: {state: 'jump', duration: 0.68, loop: false, isSuperpowerVfx: false},
+  landing: {state: 'landing', duration: 0.4, loop: false, isSuperpowerVfx: false},
   attack_basic: {
     state: 'attack_basic',
-    duration: 0.56,
+    duration: 0.58,
     loop: false,
     impactAtSec: 0.28,
     isSuperpowerVfx: false,
@@ -49,10 +52,10 @@ export const BHIMA_PROCEDURAL_CLIP_SPECS: Record<ProceduralClipSpec['state'], Pr
   defend: {state: 'defend', duration: 1.2, loop: true, isSuperpowerVfx: false},
   hit: {state: 'hit', duration: 0.38, loop: false, isSuperpowerVfx: false},
   victory: {state: 'victory', duration: 2.4, loop: true, isSuperpowerVfx: false},
-  defeat: {state: 'defeat', duration: 1.1, loop: false, isSuperpowerVfx: false},
+  defeat: {state: 'defeat', duration: SHARED_DEFEAT_DURATION_SEC, loop: false, isSuperpowerVfx: false},
   superpower_1: {
     state: 'superpower_1',
-    duration: 1.05,
+    duration: 1.08,
     loop: false,
     impactAtSec: 0.56,
     isSuperpowerVfx: true,
@@ -61,7 +64,7 @@ export const BHIMA_PROCEDURAL_CLIP_SPECS: Record<ProceduralClipSpec['state'], Pr
     state: 'superpower_2',
     duration: 1.18,
     loop: false,
-    impactAtSec: 0.64,
+    impactAtSec: 0.62,
     isSuperpowerVfx: true,
   },
 };
@@ -70,7 +73,7 @@ type BoneAngleDelta = [number, number, number]; // [pitchDeg, yawDeg, rollDeg] i
 
 interface PoseFrame {
   t: number; // Normalized 0..1
-  hipsOffset?: [number, number, number]; // Local character-space meters [right(-)/left(+), up(+), forward(+)]
+  hipsOffset?: [number, number, number]; // Local character-space meters [left(+), up(+), forward(+)]
   bones: Partial<Record<string, BoneAngleDelta>>;
 }
 
@@ -103,11 +106,10 @@ const DEG = Math.PI / 180;
  * Character-space angle convention (derived from right-handed basis:
  * charLeft = normalize(LeftShoulder - RightShoulder), charUp = +Y, charFwd = charLeft × charUp):
  * - Pitch (+ around charLeft): torso/head lean FORWARD; hanging arm/leg swings BACKWARD; knee bends BACKWARD.
- *   Therefore raising an arm/leg forward uses NEGATIVE pitch; bending an elbow forward uses NEGATIVE pitch.
  * - Yaw (+ around charUp): turns chest/head toward LEFT; negative turns RIGHT.
- * - Roll (+ around charFwd): tilts/raises hanging LEFT arm outward (+roll) and RIGHT arm outward (-roll).
+ * - Roll (+ around charFwd): raises LEFT arm outward (+roll) and RIGHT arm outward (-roll).
  */
-const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
+const POSE_TIMELINES: Record<Exclude<ProceduralClipSpec['state'], 'defeat'>, PoseFrame[]> = {
   idle: [
     {
       t: 0,
@@ -118,8 +120,8 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
         'mixamorig:Head': [-2, 0, 0],
         'mixamorig:LeftArm': [-8, 0, 12],
         'mixamorig:LeftForeArm': [-26, 0, 10],
-        'mixamorig:RightArm': [-14, 0, -14],
-        'mixamorig:RightForeArm': [-34, 0, -10],
+        'mixamorig:RightArm': [-16, 0, -14],
+        'mixamorig:RightForeArm': [-36, 0, -10],
         'mixamorig:RightHand': [-8, 0, 0],
         'mixamorig:LeftUpLeg': [-4, 0, 4],
         'mixamorig:LeftLeg': [6, 0, 0],
@@ -136,8 +138,8 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
         'mixamorig:Head': [1, -2, 0],
         'mixamorig:LeftArm': [-11, 0, 15],
         'mixamorig:LeftForeArm': [-31, 0, 10],
-        'mixamorig:RightArm': [-18, 0, -17],
-        'mixamorig:RightForeArm': [-38, 0, -10],
+        'mixamorig:RightArm': [-20, 0, -17],
+        'mixamorig:RightForeArm': [-40, 0, -10],
         'mixamorig:RightHand': [-10, 0, 0],
         'mixamorig:LeftUpLeg': [-3, 0, 4],
         'mixamorig:LeftLeg': [4, 0, 0],
@@ -154,8 +156,8 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
         'mixamorig:Head': [-2, 0, 0],
         'mixamorig:LeftArm': [-8, 0, 12],
         'mixamorig:LeftForeArm': [-26, 0, 10],
-        'mixamorig:RightArm': [-14, 0, -14],
-        'mixamorig:RightForeArm': [-34, 0, -10],
+        'mixamorig:RightArm': [-16, 0, -14],
+        'mixamorig:RightForeArm': [-36, 0, -10],
         'mixamorig:RightHand': [-8, 0, 0],
         'mixamorig:LeftUpLeg': [-4, 0, 4],
         'mixamorig:LeftLeg': [6, 0, 0],
@@ -197,15 +199,14 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
       hipsOffset: [0, 0, 0],
       bones: {
         'mixamorig:Spine': [2, 0, 0],
-        'mixamorig:RightArm': [-14, 0, -14],
-        'mixamorig:RightForeArm': [-34, 0, -10],
+        'mixamorig:RightArm': [-16, 0, -14],
+        'mixamorig:RightForeArm': [-36, 0, -10],
         'mixamorig:LeftArm': [-8, 0, 12],
         'mixamorig:LeftForeArm': [-26, 0, 10],
       },
     },
   ],
 
-  // Proper takeoff crouch -> airborne tuck (leaves ground cleanly!) -> landing absorb -> idle
   jump: [
     {
       t: 0,
@@ -218,7 +219,7 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
     },
     {
       t: 0.18,
-      hipsOffset: [0, -0.095, 0],
+      hipsOffset: [0, -0.09, 0],
       bones: {
         'mixamorig:Spine': [18, 0, 0],
         'mixamorig:Spine2': [22, 0, 0],
@@ -235,7 +236,7 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
     },
     {
       t: 0.5,
-      hipsOffset: [0, 0.48, 0.04], // ~0.97m vertical apex at 2.02× scale
+      hipsOffset: [0, 0.46, 0.04],
       bones: {
         'mixamorig:Spine': [-6, 0, 0],
         'mixamorig:Spine2': [-8, 0, 0],
@@ -253,8 +254,8 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
       },
     },
     {
-      t: 0.82,
-      hipsOffset: [0, -0.09, 0.01],
+      t: 0.86,
+      hipsOffset: [0, -0.08, 0.01],
       bones: {
         'mixamorig:Spine': [16, 0, 0],
         'mixamorig:Spine2': [20, 0, 0],
@@ -268,74 +269,132 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
     },
     {
       t: 1,
-      hipsOffset: [0, 0, 0],
+      hipsOffset: [0, -0.03, 0],
       bones: {
-        'mixamorig:Spine': [2, 0, 0],
-        'mixamorig:RightArm': [-14, 0, -14],
-        'mixamorig:RightForeArm': [-34, 0, -10],
-        'mixamorig:LeftArm': [-8, 0, 12],
-        'mixamorig:LeftForeArm': [-26, 0, 10],
+        'mixamorig:Spine': [10, 0, 0],
+        'mixamorig:RightArm': [-16, 0, -16],
+        'mixamorig:RightForeArm': [-36, 0, -10],
+        'mixamorig:LeftArm': [-10, 0, 14],
+        'mixamorig:LeftForeArm': [-28, 0, 10],
+        'mixamorig:LeftUpLeg': [-18, 0, 5],
+        'mixamorig:LeftLeg': [28, 0, 0],
+        'mixamorig:RightUpLeg': [-18, 0, -5],
+        'mixamorig:RightLeg': [28, 0, 0],
       },
     },
   ],
 
-  // Controlled fantasy Gada swing (prep -> windup -> diagonal sweep -> follow-through -> recovery)
+  landing: [
+    {
+      t: 0,
+      hipsOffset: [0, -0.03, 0],
+      bones: {
+        'mixamorig:Spine': [12, 0, 0],
+        'mixamorig:Spine2': [14, 0, 0],
+        'mixamorig:LeftUpLeg': [-22, 0, 6],
+        'mixamorig:LeftLeg': [36, 0, 0],
+        'mixamorig:RightUpLeg': [-22, 0, -6],
+        'mixamorig:RightLeg': [36, 0, 0],
+        'mixamorig:LeftArm': [-12, 0, 22],
+        'mixamorig:RightArm': [-16, 0, -22],
+      },
+    },
+    {
+      t: 0.35,
+      hipsOffset: [0, -0.075, 0.02],
+      bones: {
+        'mixamorig:Spine': [16, 0, 0],
+        'mixamorig:Spine2': [18, 0, 0],
+        'mixamorig:Head': [-8, 0, 0],
+        'mixamorig:LeftUpLeg': [-30, 0, 7],
+        'mixamorig:LeftLeg': [48, 0, 0],
+        'mixamorig:RightUpLeg': [-30, 0, -7],
+        'mixamorig:RightLeg': [48, 0, 0],
+        'mixamorig:LeftArm': [-4, 0, 26],
+        'mixamorig:LeftForeArm': [-34, 0, 12],
+        'mixamorig:RightArm': [-14, 0, -26],
+        'mixamorig:RightForeArm': [-42, 0, -12],
+      },
+    },
+    {
+      t: 1,
+      hipsOffset: [0, 0, 0],
+      bones: {
+        'mixamorig:Spine': [2, 0, 0],
+        'mixamorig:Spine2': [2, 0, 0],
+        'mixamorig:Head': [-2, 0, 0],
+        'mixamorig:LeftArm': [-8, 0, 12],
+        'mixamorig:LeftForeArm': [-26, 0, 10],
+        'mixamorig:RightArm': [-16, 0, -14],
+        'mixamorig:RightForeArm': [-36, 0, -10],
+        'mixamorig:RightHand': [-8, 0, 0],
+        'mixamorig:LeftUpLeg': [-4, 0, 4],
+        'mixamorig:LeftLeg': [6, 0, 0],
+        'mixamorig:RightUpLeg': [-4, 0, -4],
+        'mixamorig:RightLeg': [6, 0, 0],
+      },
+    },
+  ],
+
+  // Full-body Gada swing: coil right & lift Gada -> explosive forward diagonal strike (t=0.48) -> follow-through
   attack_basic: [
     {
       t: 0,
       hipsOffset: [0, 0, 0],
       bones: {
-        'mixamorig:RightArm': [-14, 0, -14],
-        'mixamorig:RightForeArm': [-34, 0, -10],
+        'mixamorig:RightArm': [-16, 0, -14],
+        'mixamorig:RightForeArm': [-36, 0, -10],
+        'mixamorig:RightHand': [-8, 0, 0],
       },
     },
     {
-      t: 0.28,
+      t: 0.26,
       hipsOffset: [0, -0.04, -0.03],
       bones: {
-        'mixamorig:Hips': [4, -26, 0],
+        'mixamorig:Hips': [4, -28, 0],
         'mixamorig:Spine': [6, -34, 0],
-        'mixamorig:Spine2': [2, -46, 0],
-        'mixamorig:Head': [0, 24, 0],
-        'mixamorig:RightArm': [-95, -28, -58],
-        'mixamorig:RightForeArm': [-115, -18, -32],
-        'mixamorig:RightHand': [-18, -12, 0],
-        'mixamorig:LeftArm': [-38, 12, 22],
-        'mixamorig:LeftForeArm': [-68, 10, 12],
+        'mixamorig:Spine2': [-4, -46, 0],
+        'mixamorig:Head': [2, 24, 0],
+        'mixamorig:RightArm': [-104, -26, -62],
+        'mixamorig:RightForeArm': [-118, -14, -30],
+        'mixamorig:RightHand': [-18, -10, 0],
+        'mixamorig:LeftArm': [-42, 14, 24],
+        'mixamorig:LeftForeArm': [-70, 10, 12],
         'mixamorig:LeftUpLeg': [-18, 0, 6],
-        'mixamorig:LeftLeg': [24, 0, 0],
+        'mixamorig:LeftLeg': [26, 0, 0],
         'mixamorig:RightUpLeg': [12, 0, -6],
-        'mixamorig:RightLeg': [14, 0, 0],
+        'mixamorig:RightLeg': [16, 0, 0],
       },
     },
     {
-      t: 0.54, // Impact!
-      hipsOffset: [0, -0.05, 0.08],
+      t: 0.48, // Exact Gada strike apex synced to impactAtSec (0.28s)
+      hipsOffset: [0, -0.055, 0.09],
       bones: {
-        'mixamorig:Hips': [10, 24, 0],
-        'mixamorig:Spine': [18, 36, 0],
-        'mixamorig:Spine2': [24, 48, -6],
-        'mixamorig:Head': [-6, -26, 0],
-        'mixamorig:RightArm': [-86, 38, 16],
-        'mixamorig:RightForeArm': [-66, 22, 10],
-        'mixamorig:RightHand': [-8, 12, 0],
-        'mixamorig:LeftArm': [18, -14, 24],
+        'mixamorig:Hips': [12, 26, 0],
+        'mixamorig:Spine': [20, 38, 0],
+        'mixamorig:Spine2': [26, 48, -6],
+        'mixamorig:Head': [-8, -28, 0],
+        'mixamorig:RightArm': [-88, 36, 14],
+        'mixamorig:RightForeArm': [-64, 20, 8],
+        'mixamorig:RightHand': [-6, 10, 0],
+        'mixamorig:LeftArm': [18, -16, 26],
         'mixamorig:LeftForeArm': [-36, -8, 12],
-        'mixamorig:LeftUpLeg': [-26, 0, 6],
-        'mixamorig:LeftLeg': [34, 0, 0],
-        'mixamorig:RightUpLeg': [16, 0, -6],
+        'mixamorig:LeftUpLeg': [-28, 0, 7],
+        'mixamorig:LeftLeg': [36, 0, 0],
+        'mixamorig:RightUpLeg': [16, 0, -7],
         'mixamorig:RightLeg': [18, 0, 0],
       },
     },
     {
-      t: 0.78,
+      t: 0.76,
       hipsOffset: [0, -0.02, 0.04],
       bones: {
         'mixamorig:Hips': [4, 18, 0],
-        'mixamorig:Spine': [10, 22, 0],
-        'mixamorig:Spine2': [12, 26, 0],
-        'mixamorig:RightArm': [-56, 28, 12],
-        'mixamorig:RightForeArm': [-52, 14, 8],
+        'mixamorig:Spine': [10, 20, 0],
+        'mixamorig:Spine2': [12, 24, 0],
+        'mixamorig:RightArm': [-56, 26, 10],
+        'mixamorig:RightForeArm': [-52, 12, 6],
+        'mixamorig:RightHand': [-8, 0, 0],
         'mixamorig:LeftArm': [-4, 0, 16],
       },
     },
@@ -344,22 +403,23 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
       hipsOffset: [0, 0, 0],
       bones: {
         'mixamorig:Spine': [2, 0, 0],
-        'mixamorig:RightArm': [-14, 0, -14],
-        'mixamorig:RightForeArm': [-34, 0, -10],
+        'mixamorig:RightArm': [-16, 0, -14],
+        'mixamorig:RightForeArm': [-36, 0, -10],
+        'mixamorig:RightHand': [-8, 0, 0],
         'mixamorig:LeftArm': [-8, 0, 12],
         'mixamorig:LeftForeArm': [-26, 0, 10],
       },
     },
   ],
 
-  // Distinct heavy overhead Gada slam (no superpower flames)
+  // Heavy overhead two-stage Gada smash (for 30/40 HP slots, no superpower flames)
   attack_super: [
     {
       t: 0,
       hipsOffset: [0, 0, 0],
       bones: {
-        'mixamorig:RightArm': [-14, 0, -14],
-        'mixamorig:RightForeArm': [-34, 0, -10],
+        'mixamorig:RightArm': [-16, 0, -14],
+        'mixamorig:RightForeArm': [-36, 0, -10],
       },
     },
     {
@@ -382,7 +442,7 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
       },
     },
     {
-      t: 0.56, // Impact!
+      t: 0.53,
       hipsOffset: [0, -0.1, 0.11],
       bones: {
         'mixamorig:Hips': [16, 8, 0],
@@ -414,15 +474,14 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
       hipsOffset: [0, 0, 0],
       bones: {
         'mixamorig:Spine': [2, 0, 0],
-        'mixamorig:RightArm': [-14, 0, -14],
-        'mixamorig:RightForeArm': [-34, 0, -10],
+        'mixamorig:RightArm': [-16, 0, -14],
+        'mixamorig:RightForeArm': [-36, 0, -10],
         'mixamorig:LeftArm': [-8, 0, 12],
         'mixamorig:LeftForeArm': [-26, 0, 10],
       },
     },
   ],
 
-  // Bracing defensive stance holding the Gada diagonally across the chest
   defend: [
     {
       t: 0,
@@ -483,7 +542,6 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
     },
   ],
 
-  // Non-graphic impact recoil
   hit: [
     {t: 0, hipsOffset: [0, 0, 0], bones: {}},
     {
@@ -509,15 +567,14 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
       hipsOffset: [0, 0, 0],
       bones: {
         'mixamorig:Spine': [2, 0, 0],
-        'mixamorig:RightArm': [-14, 0, -14],
-        'mixamorig:RightForeArm': [-34, 0, -10],
+        'mixamorig:RightArm': [-16, 0, -14],
+        'mixamorig:RightForeArm': [-36, 0, -10],
         'mixamorig:LeftArm': [-8, 0, 12],
         'mixamorig:LeftForeArm': [-26, 0, 10],
       },
     },
   ],
 
-  // Triumphant victory pose holding Gada skyward
   victory: [
     {
       t: 0,
@@ -572,51 +629,11 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
     },
   ],
 
-  // Kneeling defeat slump (Gada stays rigidly in right hand)
-  defeat: [
-    {t: 0, hipsOffset: [0, 0, 0], bones: {}},
-    {
-      t: 0.45,
-      hipsOffset: [0, -0.14, -0.02],
-      bones: {
-        'mixamorig:Hips': [10, 0, 0],
-        'mixamorig:Spine': [24, 0, 0],
-        'mixamorig:Spine2': [30, 0, 0],
-        'mixamorig:Head': [22, 0, 0],
-        'mixamorig:LeftUpLeg': [-56, 0, 8],
-        'mixamorig:LeftLeg': [82, 0, 0],
-        'mixamorig:RightUpLeg': [8, 0, -8],
-        'mixamorig:RightLeg': [72, 0, 0],
-        'mixamorig:RightArm': [-22, 0, -22],
-        'mixamorig:RightForeArm': [-28, 0, -10],
-        'mixamorig:LeftArm': [-18, 0, 18],
-      },
-    },
-    {
-      t: 1,
-      hipsOffset: [0, -0.22, 0.02],
-      bones: {
-        'mixamorig:Hips': [18, -6, 0],
-        'mixamorig:Spine': [36, -6, 0],
-        'mixamorig:Spine2': [46, -8, 0],
-        'mixamorig:Head': [34, 0, 0],
-        'mixamorig:LeftUpLeg': [-72, 0, 10],
-        'mixamorig:LeftLeg': [96, 0, 0],
-        'mixamorig:RightUpLeg': [14, 0, -10],
-        'mixamorig:RightLeg': [90, 0, 0],
-        'mixamorig:RightArm': [-38, 0, -24],
-        'mixamorig:RightForeArm': [-24, 0, -10],
-        'mixamorig:LeftArm': [-44, 0, 22],
-        'mixamorig:LeftForeArm': [-36, 0, 10],
-      },
-    },
-  ],
-
-  // SUPERPOWER 1 (Gada Yuddha): High leaping overhead meteor smash — impact at t=0.53 (0.56s)
+  // SUPERPOWER 1 (Meteor Smash): Overhead leaping Gada slam -> dark-golden flames on Bhima + meteor cone on enemy
   superpower_1: [
     {t: 0, hipsOffset: [0, 0, 0], bones: {}},
     {
-      t: 0.18, // Deep power coil
+      t: 0.18,
       hipsOffset: [0, -0.11, -0.05],
       bones: {
         'mixamorig:Hips': [12, -16, 0],
@@ -634,7 +651,7 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
       },
     },
     {
-      t: 0.39, // Soaring apex overhead raise
+      t: 0.38,
       hipsOffset: [0, 0.36, 0.06],
       bones: {
         'mixamorig:Hips': [-8, 0, 0],
@@ -653,7 +670,7 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
       },
     },
     {
-      t: 0.53, // Impact frame!
+      t: 0.52, // Impact synced to impactAtSec (0.56s)
       hipsOffset: [0, -0.14, 0.14],
       bones: {
         'mixamorig:Hips': [22, 10, 0],
@@ -672,7 +689,7 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
       },
     },
     {
-      t: 0.78, // Impact hold & power rise
+      t: 0.78,
       hipsOffset: [0, -0.06, 0.08],
       bones: {
         'mixamorig:Hips': [10, 6, 0],
@@ -687,89 +704,95 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
       hipsOffset: [0, 0, 0],
       bones: {
         'mixamorig:Spine': [2, 0, 0],
-        'mixamorig:RightArm': [-14, 0, -14],
-        'mixamorig:RightForeArm': [-34, 0, -10],
+        'mixamorig:RightArm': [-16, 0, -14],
+        'mixamorig:RightForeArm': [-36, 0, -10],
         'mixamorig:LeftArm': [-8, 0, 12],
         'mixamorig:LeftForeArm': [-26, 0, 10],
       },
     },
   ],
 
-  // SUPERPOWER 2 (Vayu Force / Mahabal): Spinning tempest whirlwind cleave — impact at t=0.54 (0.64s)
+  // SUPERPOWER 2 (Thunder Attack): Distinct sky-charge stance + forward Gada conduit lunge firing thunderbolts at enemy
   superpower_2: [
     {t: 0, hipsOffset: [0, 0, 0], bones: {}},
     {
-      t: 0.18, // Wide deep coil right
-      hipsOffset: [0, -0.08, -0.03],
+      t: 0.22, // Plant wide stance, draw Gada skyward to summon thunder
+      hipsOffset: [0, -0.06, -0.04],
       bones: {
-        'mixamorig:Hips': [8, -42, 0],
-        'mixamorig:Spine': [10, -48, 0],
-        'mixamorig:Spine2': [8, -58, 0],
-        'mixamorig:Head': [0, 32, 0],
-        'mixamorig:RightArm': [-82, -48, -68],
-        'mixamorig:RightForeArm': [-92, -32, -38],
-        'mixamorig:LeftArm': [-46, 18, 36],
-        'mixamorig:LeftForeArm': [-72, 12, 18],
+        'mixamorig:Hips': [-4, -18, 0],
+        'mixamorig:Spine': [-10, -16, 0],
+        'mixamorig:Spine2': [-16, -20, 0],
+        'mixamorig:Head': [-12, 16, 0],
+        'mixamorig:RightArm': [-156, -12, -36],
+        'mixamorig:RightForeArm': [-148, -6, -20],
+        'mixamorig:RightHand': [-18, 0, 0],
+        'mixamorig:LeftArm': [-68, 12, 34],
+        'mixamorig:LeftForeArm': [-56, 8, 18],
         'mixamorig:LeftUpLeg': [-24, 0, 10],
         'mixamorig:LeftLeg': [34, 0, 0],
+        'mixamorig:RightUpLeg': [10, 0, -10],
+        'mixamorig:RightLeg': [22, 0, 0],
+      },
+    },
+    {
+      t: 0.39, // Peak storm charge overhead
+      hipsOffset: [0, -0.03, -0.02],
+      bones: {
+        'mixamorig:Hips': [-6, -24, 0],
+        'mixamorig:Spine': [-14, -22, 0],
+        'mixamorig:Spine2': [-22, -26, 0],
+        'mixamorig:Head': [-14, 20, 0],
+        'mixamorig:RightArm': [-168, -16, -32],
+        'mixamorig:RightForeArm': [-162, -10, -16],
+        'mixamorig:RightHand': [-22, 0, 0],
+        'mixamorig:LeftArm': [-86, 16, 26],
+        'mixamorig:LeftForeArm': [-72, 10, 14],
+        'mixamorig:LeftUpLeg': [-26, 0, 10],
+        'mixamorig:LeftLeg': [36, 0, 0],
         'mixamorig:RightUpLeg': [12, 0, -10],
-        'mixamorig:RightLeg': [26, 0, 0],
+        'mixamorig:RightLeg': [24, 0, 0],
       },
     },
     {
-      t: 0.36, // First half of spin sweep
-      hipsOffset: [0, 0.08, 0.04],
+      t: 0.53, // Impact frame: forward Gada thunder thrust discharging horizontal bolts toward opponent
+      hipsOffset: [0, -0.08, 0.14],
       bones: {
-        'mixamorig:Hips': [6, 95, 0],
-        'mixamorig:Spine': [12, 95, 0],
-        'mixamorig:Spine2': [14, 95, 0],
-        'mixamorig:RightArm': [-88, 95, -72],
-        'mixamorig:RightForeArm': [-82, 95, -42],
-        'mixamorig:LeftArm': [-42, 95, 42],
-        'mixamorig:LeftForeArm': [-62, 95, 24],
-        'mixamorig:LeftUpLeg': [-18, 95, 10],
-        'mixamorig:RightUpLeg': [10, 95, -10],
+        'mixamorig:Hips': [12, 20, 0],
+        'mixamorig:Spine': [20, 26, 0],
+        'mixamorig:Spine2': [26, 30, -4],
+        'mixamorig:Head': [-10, -20, 0],
+        'mixamorig:RightArm': [-88, 14, -8],
+        'mixamorig:RightForeArm': [-72, 8, -4],
+        'mixamorig:RightHand': [-8, 0, 0],
+        'mixamorig:LeftArm': [16, -12, 28],
+        'mixamorig:LeftForeArm': [-28, -6, 14],
+        'mixamorig:LeftUpLeg': [-34, 0, 9],
+        'mixamorig:LeftLeg': [48, 0, 0],
+        'mixamorig:RightUpLeg': [18, 0, -9],
+        'mixamorig:RightLeg': [22, 0, 0],
       },
     },
     {
-      t: 0.54, // 360° completion cyclone impact!
-      hipsOffset: [0, -0.09, 0.12],
+      t: 0.8, // Hold thunder release follow-through
+      hipsOffset: [0, -0.04, 0.08],
       bones: {
-        'mixamorig:Hips': [14, 215, 0],
-        'mixamorig:Spine': [20, 225, 0],
-        'mixamorig:Spine2': [26, 236, -8],
-        'mixamorig:RightArm': [-92, 235, 18],
-        'mixamorig:RightForeArm': [-78, 225, 12],
-        'mixamorig:LeftArm': [-16, 185, 36],
-        'mixamorig:LeftForeArm': [-42, 185, 18],
-        'mixamorig:LeftUpLeg': [-28, 210, 10],
-        'mixamorig:LeftLeg': [40, 0, 0],
-        'mixamorig:RightUpLeg': [14, 210, -10],
-        'mixamorig:RightLeg': [26, 0, 0],
-      },
-    },
-    {
-      t: 0.78, // Whirlwind follow-through returning to front
-      hipsOffset: [0, -0.04, 0.05],
-      bones: {
-        'mixamorig:Hips': [6, 330, 0],
-        'mixamorig:Spine': [10, 342, 0],
-        'mixamorig:Spine2': [12, 348, 0],
-        'mixamorig:RightArm': [-62, 348, -16],
-        'mixamorig:RightForeArm': [-60, 348, -10],
-        'mixamorig:LeftArm': [-22, 345, 22],
+        'mixamorig:Hips': [8, 14, 0],
+        'mixamorig:Spine': [12, 16, 0],
+        'mixamorig:Spine2': [16, 18, 0],
+        'mixamorig:RightArm': [-74, 10, -10],
+        'mixamorig:RightForeArm': [-66, 6, -6],
+        'mixamorig:LeftArm': [4, -4, 18],
       },
     },
     {
       t: 1,
       hipsOffset: [0, 0, 0],
       bones: {
-        'mixamorig:Hips': [0, 360, 0],
-        'mixamorig:Spine': [2, 360, 0],
-        'mixamorig:RightArm': [-14, 360, -14],
-        'mixamorig:RightForeArm': [-34, 360, -10],
-        'mixamorig:LeftArm': [-8, 360, 12],
-        'mixamorig:LeftForeArm': [-26, 360, 10],
+        'mixamorig:Spine': [2, 0, 0],
+        'mixamorig:RightArm': [-16, 0, -14],
+        'mixamorig:RightForeArm': [-36, 0, -10],
+        'mixamorig:LeftArm': [-8, 0, 12],
+        'mixamorig:LeftForeArm': [-26, 0, 10],
       },
     },
   ],
@@ -779,7 +802,6 @@ const POSE_TIMELINES: Record<ProceduralClipSpec['state'], PoseFrame[]> = {
  * Generates Three.js AnimationClips on the actual Mixamo skeleton of a loaded GLB,
  * authored in true anatomical character space (computed from real rest shoulders) so
  * arms, knees, torso, and the rigidly weighted Gada rotate without dislocating joints.
- * Every clip is explicitly tagged `userData.source = 'procedural_temporary'`.
  */
 export function buildProceduralMixamoClips(
   modelRoot: THREE.Group,
@@ -802,7 +824,6 @@ export function buildProceduralMixamoClips(
     return [];
   }
 
-  // Save rest local transforms relative to modelRoot
   const savedPos = modelRoot.position.clone();
   const savedRot = modelRoot.rotation.clone();
   const savedScale = modelRoot.scale.clone();
@@ -841,7 +862,6 @@ export function buildProceduralMixamoClips(
     restParentWorldQ.set(name, pwq);
   }
 
-  // Restore modelRoot transform immediately
   modelRoot.position.copy(savedPos);
   modelRoot.rotation.copy(savedRot);
   modelRoot.scale.copy(savedScale);
@@ -860,13 +880,20 @@ export function buildProceduralMixamoClips(
 
   for (const [state, spec] of Object.entries(BHIMA_PROCEDURAL_CLIP_SPECS)) {
     if (skipStates.has(state)) continue;
-    const frames = POSE_TIMELINES[state as ProceduralClipSpec['state']];
+    if (state === 'defeat') {
+      const defeatClip = buildSharedMixamoDefeatClip(modelRoot, spec.duration);
+      if (defeatClip) {
+        clips.push(defeatClip);
+      }
+      continue;
+    }
+
+    const frames = POSE_TIMELINES[state as Exclude<ProceduralClipSpec['state'], 'defeat'>];
     if (!frames || frames.length < 2) continue;
 
     const times = frames.map((f) => f.t * spec.duration);
     const tracks: THREE.KeyframeTrack[] = [];
 
-    // 1. Hips position track anchored around rest Hips position (zero drift!)
     const hipsPosValues: number[] = [];
     for (const f of frames) {
       const [ox, oy, oz] = f.hipsOffset ?? [0, 0, 0];
@@ -877,11 +904,8 @@ export function buildProceduralMixamoClips(
         .addScaledVector(charFwd, oz);
       hipsPosValues.push(tmpOffset.x, tmpOffset.y, tmpOffset.z);
     }
-    tracks.push(
-      new THREE.VectorKeyframeTrack(`${hips.name}.position`, times, hipsPosValues),
-    );
+    tracks.push(new THREE.VectorKeyframeTrack(`${hips.name}.position`, times, hipsPosValues));
 
-    // 2. Bone quaternion tracks computed hierarchically in character space
     const boneQuatArrays = new Map<string, {actualName: string; values: number[]}>();
     for (const {name} of PARENT_CHAIN) {
       const b = getBone(name);
@@ -897,7 +921,6 @@ export function buildProceduralMixamoClips(
         const rWQ = restWorldQ.get(name)!;
         const [pDeg, yDeg, rDeg] = f.bones[name] ?? [0, 0, 0];
 
-        // Compose world-space anatomical delta: yaw (turn) * pitch (bend) * roll (abduct)
         qYaw.setFromAxisAngle(charUp, yDeg * DEG);
         qPitch.setFromAxisAngle(charLeft, pDeg * DEG);
         qRoll.setFromAxisAngle(charFwd, rDeg * DEG);
@@ -906,8 +929,7 @@ export function buildProceduralMixamoClips(
         qWorldTarget.copy(qDelta).multiply(rWQ);
         frameWorldQ.set(name, qWorldTarget.clone());
 
-        const parentWQ =
-          (parent && frameWorldQ.get(parent)) || restParentWorldQ.get(name)!;
+        const parentWQ = (parent && frameWorldQ.get(parent)) || restParentWorldQ.get(name)!;
         qParentInv.copy(parentWQ).invert();
         qLocalTarget.copy(qParentInv).multiply(qWorldTarget).normalize();
 
@@ -928,29 +950,49 @@ export function buildProceduralMixamoClips(
   return clips;
 }
 
-// --- Mobile-Optimized Dark-Golden Flame & Energy Superpower VFX ---
+// --- Mobile-Optimized Dark-Golden Meteor Smash & Thunder Attack Superpower VFX ---
 
 export interface SuperpowerVfxHandle {
   group: THREE.Group;
   trigger: (mode: 'superpower_1' | 'superpower_2', durationSec: number, impactAtSec: number) => void;
   stop: () => void;
-  update: (dt: number, handAnchor: THREE.Object3D | null) => void;
+  update: (
+    dt: number,
+    handAnchor: THREE.Object3D | null,
+    targetWorldPos?: THREE.Vector3 | null,
+  ) => void;
   dispose: () => void;
 }
 
-function createSoftFlameSpriteTexture(): THREE.CanvasTexture {
-  const size = 64;
+function createSoftFlameSpriteTexture(): THREE.Texture {
+  if (typeof document === 'undefined') {
+    const data = new Uint8Array([245, 158, 11, 255]);
+    const fallbackTex = new THREE.DataTexture(data, 1, 1);
+    fallbackTex.colorSpace = THREE.SRGBColorSpace;
+    fallbackTex.needsUpdate = true;
+    return fallbackTex;
+  }
+  const size = 96;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d')!;
-  const grad = ctx.createRadialGradient(size / 2, size / 2, 2, size / 2, size / 2, size / 2);
-  grad.addColorStop(0.0, 'rgba(254, 243, 199, 1.0)'); // Crisp golden core
-  grad.addColorStop(0.28, 'rgba(245, 158, 11, 0.92)'); // Dark-golden flame
-  grad.addColorStop(0.62, 'rgba(180, 83, 9, 0.55)'); // Burnished amber edge
-  grad.addColorStop(1.0, 'rgba(69, 26, 3, 0.0)'); // Smoky bronze fadeout
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, size, size);
+  const half = size * 0.5;
+  const lobes = [
+    {ox: 0, oy: 4, r: 44, c0: 'rgba(180, 83, 9, 0.55)', c1: 'rgba(69, 26, 3, 0.0)'},
+    {ox: -10, oy: -4, r: 30, c0: 'rgba(217, 119, 6, 0.72)', c1: 'rgba(120, 53, 15, 0.0)'},
+    {ox: 11, oy: -6, r: 28, c0: 'rgba(245, 158, 11, 0.75)', c1: 'rgba(146, 64, 14, 0.0)'},
+    {ox: -2, oy: -10, r: 24, c0: 'rgba(251, 191, 36, 0.85)', c1: 'rgba(217, 119, 6, 0.0)'},
+    {ox: 0, oy: 2, r: 18, c0: 'rgba(254, 243, 199, 1.0)', c1: 'rgba(245, 158, 11, 0.0)'},
+  ];
+  for (let i = 0; i < lobes.length; i += 1) {
+    const l = lobes[i];
+    const g = ctx.createRadialGradient(half + l.ox, half + l.oy, 1, half + l.ox, half + l.oy, l.r);
+    g.addColorStop(0.0, l.c0);
+    g.addColorStop(1.0, l.c1);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, size, size);
+  }
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
@@ -958,9 +1000,10 @@ function createSoftFlameSpriteTexture(): THREE.CanvasTexture {
 }
 
 /**
- * Lightweight dark-golden flame & magical energy emitter strictly gated to Bhima's
- * superpower_1 and superpower_2 animations. Completely hidden during idle, walk, run,
- * jump, basic attacks, defend, hit, victory, defeat, and ordinary movement.
+ * Strictly gated Superpower VFX for Bhima Ji:
+ * - `superpower_1` (Meteor Smash): Dark-golden flames engulfing Bhima + descending meteor core & cone blast directly over the ENEMY target.
+ * - `superpower_2` (Thunder Attack): Distinct sky-charge on Gada + jagged dark-golden/electric lightning bolts arcing horizontally from Bhima to the ENEMY + impact shock burst.
+ * Completely hidden during idle, walk, run, jump, landing, basic attacks, defend, hit, victory, and defeat.
  */
 export function createBhimaSuperpowerVfx(isLowMemMobile: boolean): SuperpowerVfxHandle {
   const group = new THREE.Group();
@@ -971,9 +1014,9 @@ export function createBhimaSuperpowerVfx(isLowMemMobile: boolean): SuperpowerVfx
   const particleCount = isLowMemMobile ? 36 : 56;
   const positions = new Float32Array(particleCount * 3);
   const colors = new Float32Array(particleCount * 3);
-  const seeds = new Float32Array(particleCount * 4); // [angle, radius, speed, heightOff]
+  const seeds = new Float32Array(particleCount * 4);
 
-  const cCore = new THREE.Color('#FDE68A');
+  const cCore = new THREE.Color('#FEF08A');
   const cMid = new THREE.Color('#D97706');
   const cDark = new THREE.Color('#92400E');
   const tmpColor = new THREE.Color();
@@ -998,11 +1041,11 @@ export function createBhimaSuperpowerVfx(isLowMemMobile: boolean): SuperpowerVfx
   ptsGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   ptsGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   const ptsMat = new THREE.PointsMaterial({
-    size: isLowMemMobile ? 0.55 : 0.62,
+    size: isLowMemMobile ? 0.56 : 0.64,
     map: spriteTex,
     vertexColors: true,
     transparent: true,
-    opacity: 0.9,
+    opacity: 0,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
     sizeAttenuation: true,
@@ -1011,13 +1054,13 @@ export function createBhimaSuperpowerVfx(isLowMemMobile: boolean): SuperpowerVfx
   points.frustumCulled = false;
   group.add(points);
 
-  // Dark-golden energy aura ring at feet / impact plane
+  // Bhima aura ground ring
   const groundRingGeo = new THREE.RingGeometry(0.55, 1.05, 32);
   groundRingGeo.rotateX(-Math.PI / 2);
   const groundRingMat = new THREE.MeshBasicMaterial({
     color: '#D97706',
     transparent: true,
-    opacity: 0.0,
+    opacity: 0,
     side: THREE.DoubleSide,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
@@ -1026,62 +1069,120 @@ export function createBhimaSuperpowerVfx(isLowMemMobile: boolean): SuperpowerVfx
   groundRing.position.y = 0.06;
   group.add(groundRing);
 
-  // Cyclone torus (superpower_2) & fiery impact pillar (superpower_1)
-  const vortexTorusGeo = new THREE.TorusGeometry(0.95, 0.08, 8, 36);
-  vortexTorusGeo.rotateX(Math.PI / 2);
-  const vortexTorusMat = new THREE.MeshBasicMaterial({
-    color: '#F59E0B',
-    transparent: true,
-    opacity: 0.0,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-  });
-  const vortexTorus = new THREE.Mesh(vortexTorusGeo, vortexTorusMat);
-  vortexTorus.position.y = 0.95;
-  group.add(vortexTorus);
-
-  const pillarGeo = new THREE.CylinderGeometry(0.35, 1.05, 3.2, 16, 1, true);
-  const pillarMat = new THREE.MeshBasicMaterial({
+  // Enemy-centered Meteor Smash impact cone & ground crater ring (Superpower 1)
+  const meteorConeGeo = new THREE.ConeGeometry(1.35, 3.1, 18, 1, true);
+  const meteorConeMat = new THREE.MeshBasicMaterial({
     color: '#B45309',
     transparent: true,
-    opacity: 0.0,
+    opacity: 0,
     side: THREE.DoubleSide,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
-  const pillar = new THREE.Mesh(pillarGeo, pillarMat);
-  pillar.position.y = 1.6;
-  group.add(pillar);
+  const meteorCone = new THREE.Mesh(meteorConeGeo, meteorConeMat);
+  meteorCone.visible = false;
+  group.add(meteorCone);
 
-  // Hand glow orb synced strictly to mixamorig:RightHand during superpower
+  const meteorCoreGeo = new THREE.SphereGeometry(0.42, 12, 10);
+  const meteorCoreMat = new THREE.MeshBasicMaterial({
+    color: '#F59E0B',
+    transparent: true,
+    opacity: 0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const meteorCore = new THREE.Mesh(meteorCoreGeo, meteorCoreMat);
+  meteorCore.visible = false;
+  group.add(meteorCore);
+
+  const enemyImpactRingMat = new THREE.MeshBasicMaterial({
+    color: '#F59E0B',
+    transparent: true,
+    opacity: 0,
+    side: THREE.DoubleSide,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const enemyImpactRing = new THREE.Mesh(groundRingGeo, enemyImpactRingMat);
+  enemyImpactRing.position.y = 0.07;
+  enemyImpactRing.visible = false;
+  group.add(enemyImpactRing);
+
+  // Hand / Gada charge orb
   const handGlowGeo = new THREE.SphereGeometry(0.28, 10, 8);
   const handGlowMat = new THREE.MeshBasicMaterial({
     color: '#F59E0B',
     transparent: true,
-    opacity: 0.0,
+    opacity: 0,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
   });
   const handGlow = new THREE.Mesh(handGlowGeo, handGlowMat);
   group.add(handGlow);
 
+  // Thunder Attack (Superpower 2): 3 jagged multi-segment horizontal lightning bolts Bhima -> Enemy
+  const BOLT_COUNT = 3;
+  const SEGMENTS_PER_BOLT = 10;
+  const VERTEX_COUNT = BOLT_COUNT * SEGMENTS_PER_BOLT * 2;
+  const boltPositions = new Float32Array(VERTEX_COUNT * 3);
+  const boltGeo = new THREE.BufferGeometry();
+  boltGeo.setAttribute('position', new THREE.BufferAttribute(boltPositions, 3));
+  const boltMat = new THREE.LineBasicMaterial({
+    color: '#FDE047',
+    transparent: true,
+    opacity: 0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const thunderBolts = new THREE.LineSegments(boltGeo, boltMat);
+  thunderBolts.frustumCulled = false;
+  thunderBolts.visible = false;
+  group.add(thunderBolts);
+
+  // Secondary dark-golden thunder shockwave torus at enemy chest during Superpower 2
+  const shockTorusGeo = new THREE.TorusGeometry(0.75, 0.07, 8, 28);
+  const shockTorusMat = new THREE.MeshBasicMaterial({
+    color: '#FBBF24',
+    transparent: true,
+    opacity: 0,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+  });
+  const shockTorus = new THREE.Mesh(shockTorusGeo, shockTorusMat);
+  shockTorus.visible = false;
+  group.add(shockTorus);
+
   let active = false;
   let mode: 'superpower_1' | 'superpower_2' = 'superpower_1';
   let elapsed = 0;
-  let duration = 1.05;
+  let duration = 1.08;
   let impactAt = 0.56;
+
   const handWorldPos = new THREE.Vector3();
   const groupLocalHand = new THREE.Vector3();
+  const targetLocal = new THREE.Vector3(0, 0, 3.6);
+  const startPt = new THREE.Vector3();
+  const endPt = new THREE.Vector3();
+  const dirVec = new THREE.Vector3();
+  const perpSide = new THREE.Vector3();
 
   const stop = () => {
     active = false;
     elapsed = 0;
     group.visible = false;
     groundRingMat.opacity = 0;
-    vortexTorusMat.opacity = 0;
-    pillarMat.opacity = 0;
+    meteorConeMat.opacity = 0;
+    meteorCoreMat.opacity = 0;
+    enemyImpactRingMat.opacity = 0;
     handGlowMat.opacity = 0;
+    boltMat.opacity = 0;
+    shockTorusMat.opacity = 0;
     ptsMat.opacity = 0;
+    meteorCone.visible = false;
+    meteorCore.visible = false;
+    enemyImpactRing.visible = false;
+    thunderBolts.visible = false;
+    shockTorus.visible = false;
   };
 
   const trigger = (
@@ -1097,7 +1198,11 @@ export function createBhimaSuperpowerVfx(isLowMemMobile: boolean): SuperpowerVfx
     group.visible = true;
   };
 
-  const update = (dt: number, handAnchor: THREE.Object3D | null) => {
+  const update = (
+    dt: number,
+    handAnchor: THREE.Object3D | null,
+    targetWorldPos?: THREE.Vector3 | null,
+  ) => {
     if (!active) return;
     elapsed += Math.min(dt, 0.05);
     const t = elapsed / duration;
@@ -1106,76 +1211,193 @@ export function createBhimaSuperpowerVfx(isLowMemMobile: boolean): SuperpowerVfx
       return;
     }
 
+    if (targetWorldPos && group.parent) {
+      targetLocal.copy(targetWorldPos);
+      group.worldToLocal(targetLocal);
+    } else {
+      targetLocal.set(0, 0, 2.2);
+    }
+
     const posArr = ptsGeo.getAttribute('position') as THREE.BufferAttribute;
     const isImpactPhase = elapsed >= impactAt;
     const postImpactT = isImpactPhase
       ? Math.min(1, (elapsed - impactAt) / Math.max(0.12, duration - impactAt))
       : 0;
     const chargeT = Math.min(1, elapsed / Math.max(0.12, impactAt));
-
-    // Fade in sharply on wind-up, peak at impact, dissipate cleanly to zero
-    const envelope = isImpactPhase ? Math.max(0, 1 - postImpactT * 0.96) : Math.sin(chargeT * Math.PI * 0.5);
+    const envelope = isImpactPhase
+      ? Math.max(0, 1 - postImpactT * 0.96)
+      : Math.sin(chargeT * Math.PI * 0.5);
 
     if (handAnchor && group.parent) {
       handAnchor.getWorldPosition(handWorldPos);
       groupLocalHand.copy(handWorldPos);
       group.worldToLocal(groupLocalHand);
+      handGlow.visible = true;
       handGlow.position.copy(groupLocalHand);
-      handGlow.scale.setScalar(0.7 + envelope * 1.15 + (isImpactPhase ? (1 - postImpactT) * 1.2 : 0));
-      handGlowMat.opacity = envelope * 0.72;
+      handGlow.scale.setScalar(0.75 + envelope * 1.15 + (isImpactPhase ? (1 - postImpactT) * 1.1 : 0));
+      handGlowMat.opacity = envelope * 0.8;
     } else {
+      groupLocalHand.set(0.2, 1.35, 0.45);
+      handGlow.visible = false;
       handGlowMat.opacity = 0;
     }
 
     if (mode === 'superpower_1') {
-      // Meteor Smash: rising dark-golden embers -> ground-shattering pillar burst at impact
+      // METEOR SMASH: Dark-golden flames around Bhima + descending meteor & blast cone directly onto ENEMY
+      thunderBolts.visible = false;
+      shockTorus.visible = false;
+
       for (let i = 0; i < particleCount; i += 1) {
-        const a = seeds[i * 4] + elapsed * 1.9;
+        const a = seeds[i * 4] + elapsed * 2.4;
         const baseR = seeds[i * 4 + 1];
         const sp = seeds[i * 4 + 2];
         const h0 = seeds[i * 4 + 3];
-        const r = isImpactPhase
-          ? baseR * 0.65 + postImpactT * (2.2 + sp * 0.45)
-          : baseR * (1.25 - chargeT * 0.45);
-        const y = isImpactPhase
-          ? Math.max(0.08, (1 - postImpactT) * 1.8 * h0 + Math.sin(postImpactT * Math.PI) * 1.15 * (1 - h0 * 0.4))
-          : 0.15 + ((h0 + elapsed * sp * 0.7) % 1) * 2.15;
-        posArr.setXYZ(i, Math.cos(a) * r, y, Math.sin(a) * r);
+        if (!isImpactPhase || i % 2 === 0) {
+          // Half stay around Bhima Ji as fiery golden aura
+          const r = baseR * (isImpactPhase ? 0.9 + postImpactT * 1.4 : 1.15 - chargeT * 0.35);
+          const y = 0.14 + ((h0 + elapsed * sp * 0.75) % 1) * 2.25;
+          posArr.setXYZ(i, Math.cos(a) * r, y, Math.sin(a) * r);
+        } else {
+          // Half erupt across the enemy impact cone
+          const r = baseR * (0.4 + postImpactT * 2.2);
+          const y = Math.max(0.08, (1 - postImpactT) * 2.1 * h0 + Math.sin(postImpactT * Math.PI) * 1.25);
+          posArr.setXYZ(i, targetLocal.x + Math.cos(a) * r, y, targetLocal.z + Math.sin(a) * r);
+        }
       }
       posArr.needsUpdate = true;
-      ptsMat.opacity = envelope * 0.92;
+      ptsMat.opacity = envelope * 0.95;
 
-      groundRing.scale.setScalar(isImpactPhase ? 0.8 + postImpactT * 3.1 : 0.45 + chargeT * 0.55);
-      groundRingMat.opacity = isImpactPhase ? (1 - postImpactT) * 0.88 : chargeT * 0.36;
+      groundRing.scale.setScalar(0.55 + chargeT * 0.85);
+      groundRingMat.opacity = isImpactPhase ? (1 - postImpactT) * 0.55 : chargeT * 0.6;
 
-      pillar.visible = isImpactPhase;
-      if (isImpactPhase) {
-        pillar.scale.set(0.65 + postImpactT * 1.35, 0.9 + (1 - postImpactT) * 0.55, 0.65 + postImpactT * 1.35);
-        pillarMat.opacity = (1 - postImpactT) * 0.58;
+      // Descending meteor sphere from sky to enemy
+      if (!isImpactPhase) {
+        meteorCore.visible = chargeT > 0.2;
+        const fallProgress = Math.max(0, (chargeT - 0.2) / 0.8);
+        meteorCore.position.set(targetLocal.x, 4.4 - fallProgress * 3.1, targetLocal.z);
+        meteorCore.scale.setScalar(0.6 + fallProgress * 1.1);
+        meteorCoreMat.opacity = fallProgress * 0.9;
+        meteorCone.visible = false;
+        enemyImpactRing.visible = true;
+        enemyImpactRing.position.set(targetLocal.x, 0.08, targetLocal.z);
+        enemyImpactRing.scale.setScalar(0.45 + chargeT * 0.65);
+        enemyImpactRingMat.opacity = chargeT * 0.4;
+      } else {
+        meteorCore.visible = true;
+        meteorCore.position.set(targetLocal.x, 0.85 - postImpactT * 0.35, targetLocal.z);
+        meteorCore.scale.setScalar(1.4 + postImpactT * 1.6);
+        meteorCoreMat.opacity = (1 - postImpactT) * 0.82;
+
+        // Fiery dark-golden cone blast engulfing enemy
+        meteorCone.visible = true;
+        meteorCone.position.set(targetLocal.x, 1.55, targetLocal.z);
+        meteorCone.scale.set(0.75 + postImpactT * 1.35, 0.95 + (1 - postImpactT) * 0.45, 0.75 + postImpactT * 1.35);
+        meteorConeMat.opacity = (1 - postImpactT) * 0.74;
+
+        enemyImpactRing.visible = true;
+        enemyImpactRing.position.set(targetLocal.x, 0.08, targetLocal.z);
+        enemyImpactRing.scale.setScalar(0.95 + postImpactT * 3.25);
+        enemyImpactRingMat.opacity = (1 - postImpactT) * 0.92;
       }
-      vortexTorus.visible = false;
     } else {
-      // Spinning Tempest Cleave: spiraling horizontal dark-golden flame cyclone
+      // THUNDER ATTACK: Bhima gathers thunder overhead -> discharges jagged bolts horizontally Bhima -> Enemy
+      meteorCone.visible = false;
+      meteorCore.visible = false;
+
       for (let i = 0; i < particleCount; i += 1) {
-        const a = seeds[i * 4] + elapsed * (isImpactPhase ? 9.5 : 5.2);
+        const a = seeds[i * 4] + elapsed * 8.0;
         const baseR = seeds[i * 4 + 1];
         const h0 = seeds[i * 4 + 3];
-        const r = 0.65 + baseR * (isImpactPhase ? 1.85 + postImpactT * 1.45 : 0.9 + chargeT * 0.7);
-        const y = 0.2 + h0 * 1.9 + Math.sin(a * 2 + elapsed * 6) * 0.18;
-        posArr.setXYZ(i, Math.cos(a) * r, y, Math.sin(a) * r);
+        if (!isImpactPhase) {
+          // Sparks crackling around raised Gada overhead
+          const r = 0.25 + baseR * (0.75 - chargeT * 0.35);
+          posArr.setXYZ(
+            i,
+            groupLocalHand.x + Math.cos(a) * r,
+            groupLocalHand.y + (h0 - 0.5) * 0.75,
+            groupLocalHand.z + Math.sin(a) * r,
+          );
+        } else {
+          // Electrical sparks streaking along path & bursting on enemy
+          const along = h0;
+          const arcX = THREE.MathUtils.lerp(groupLocalHand.x, targetLocal.x, along);
+          const arcY = THREE.MathUtils.lerp(groupLocalHand.y, 1.15, along);
+          const arcZ = THREE.MathUtils.lerp(groupLocalHand.z, targetLocal.z, along);
+          const jitter = baseR * (along > 0.75 ? 1.2 + postImpactT * 1.1 : 0.42);
+          posArr.setXYZ(
+            i,
+            arcX + Math.cos(a) * jitter,
+            arcY + Math.sin(a * 1.7) * jitter * 0.65,
+            arcZ + Math.sin(a) * jitter * 0.5,
+          );
+        }
       }
       posArr.needsUpdate = true;
-      ptsMat.opacity = envelope * 0.92;
+      ptsMat.opacity = envelope * 0.95;
 
-      groundRing.scale.setScalar(0.75 + (isImpactPhase ? 1.2 + postImpactT * 2.2 : chargeT * 0.9));
-      groundRingMat.opacity = envelope * 0.76;
+      groundRing.scale.setScalar(0.55 + chargeT * 0.7);
+      groundRingMat.opacity = envelope * 0.62;
 
-      vortexTorus.visible = true;
-      vortexTorus.position.y = 0.75 + Math.sin(elapsed * 8) * 0.2;
-      vortexTorus.scale.setScalar(0.85 + (isImpactPhase ? 1.05 + postImpactT * 1.35 : chargeT * 0.65));
-      vortexTorus.rotation.z = elapsed * 10;
-      vortexTorusMat.opacity = envelope * 0.78;
-      pillar.visible = false;
+      // Update jagged lightning bolt LineSegments from Bhima Gada -> Enemy chest
+      thunderBolts.visible = isImpactPhase || chargeT > 0.55;
+      if (thunderBolts.visible) {
+        startPt.copy(groupLocalHand);
+        if (isImpactPhase) {
+          endPt.set(targetLocal.x, 1.12, targetLocal.z);
+        } else {
+          const strikeGrow = (chargeT - 0.55) / 0.45;
+          endPt.set(
+            THREE.MathUtils.lerp(groupLocalHand.x, targetLocal.x, strikeGrow * 0.45),
+            THREE.MathUtils.lerp(groupLocalHand.y, 1.15, strikeGrow * 0.45),
+            THREE.MathUtils.lerp(groupLocalHand.z, targetLocal.z, strikeGrow * 0.45),
+          );
+        }
+        dirVec.subVectors(endPt, startPt);
+        perpSide.set(-dirVec.z, 0, dirVec.x);
+        if (perpSide.lengthSq() < 1e-4) perpSide.set(1, 0, 0);
+        perpSide.normalize();
+
+        const bAttr = boltGeo.getAttribute('position') as THREE.BufferAttribute;
+        const flickerSeed = Math.floor(elapsed * 32);
+        let vIdx = 0;
+        for (let b = 0; b < BOLT_COUNT; b += 1) {
+          let prevX = startPt.x;
+          let prevY = startPt.y;
+          let prevZ = startPt.z;
+          const lateralSpread = (b - 1) * 0.22;
+          for (let s = 1; s <= SEGMENTS_PER_BOLT; s += 1) {
+            const frac = s / SEGMENTS_PER_BOLT;
+            const envJag = s === SEGMENTS_PER_BOLT ? 0 : Math.sin(frac * Math.PI);
+            const pseudo = Math.sin((flickerSeed + 1) * 12.9898 + b * 78.233 + s * 43.17);
+            const pseudoY = Math.cos((flickerSeed + 1) * 9.413 + b * 31.7 + s * 19.3);
+            const jagLat = (pseudo * 0.34 + lateralSpread) * envJag;
+            const jagVert = pseudoY * 0.28 * envJag;
+            const nx = startPt.x + dirVec.x * frac + perpSide.x * jagLat;
+            const ny = startPt.y + dirVec.y * frac + jagVert;
+            const nz = startPt.z + dirVec.z * frac + perpSide.z * jagLat;
+            bAttr.setXYZ(vIdx++, prevX, prevY, prevZ);
+            bAttr.setXYZ(vIdx++, nx, ny, nz);
+            prevX = nx;
+            prevY = ny;
+            prevZ = nz;
+          }
+        }
+        bAttr.needsUpdate = true;
+        boltMat.opacity = isImpactPhase ? (1 - postImpactT * 0.9) : 0.72;
+      }
+
+      shockTorus.visible = isImpactPhase;
+      enemyImpactRing.visible = isImpactPhase;
+      if (isImpactPhase) {
+        shockTorus.position.set(targetLocal.x, 1.12, targetLocal.z);
+        shockTorus.rotation.set(0, elapsed * 6, elapsed * 8);
+        shockTorus.scale.setScalar(0.65 + postImpactT * 1.9);
+        shockTorusMat.opacity = (1 - postImpactT) * 0.88;
+
+        enemyImpactRing.position.set(targetLocal.x, 0.08, targetLocal.z);
+        enemyImpactRing.scale.setScalar(0.8 + postImpactT * 2.8);
+        enemyImpactRingMat.opacity = (1 - postImpactT) * 0.9;
+      }
     }
   };
 
@@ -1185,12 +1407,17 @@ export function createBhimaSuperpowerVfx(isLowMemMobile: boolean): SuperpowerVfx
     ptsMat.dispose();
     groundRingGeo.dispose();
     groundRingMat.dispose();
-    vortexTorusGeo.dispose();
-    vortexTorusMat.dispose();
-    pillarGeo.dispose();
-    pillarMat.dispose();
+    meteorConeGeo.dispose();
+    meteorConeMat.dispose();
+    meteorCoreGeo.dispose();
+    meteorCoreMat.dispose();
+    enemyImpactRingMat.dispose();
     handGlowGeo.dispose();
     handGlowMat.dispose();
+    boltGeo.dispose();
+    boltMat.dispose();
+    shockTorusGeo.dispose();
+    shockTorusMat.dispose();
     spriteTex.dispose();
   };
 

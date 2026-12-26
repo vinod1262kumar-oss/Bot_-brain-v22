@@ -9,6 +9,7 @@ import {
   RetroButton,
   RetroCard,
 } from '@/src/components/ui/Primitives';
+import {useToast} from '@/src/components/ui/ToastProvider';
 import {LevelProgressCard, XpHistoryCard} from '@/src/components/XpHistoryCard';
 import {
   OperationType,
@@ -46,6 +47,7 @@ export function ProfileSettingsPage({
   const [classLevel, setClassLevel] = useState(profile.classLevel);
   const [learningStyle, setLearningStyle] = useState<LearningStyle>(profile.learningStyle);
   const [preferredSubjects, setPreferredSubjects] = useState<string[]>(profile.preferredSubjects);
+  const {showToast} = useToast();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -61,6 +63,7 @@ export function ProfileSettingsPage({
 
   const handleSave = async (event: React.FormEvent) => {
     event.preventDefault();
+    if (saving) return;
     setSavedNotice(null);
     setError(null);
 
@@ -80,6 +83,14 @@ export function ProfileSettingsPage({
     }
     setFieldErrors(errors);
     if (Object.keys(errors).length > 0) return;
+
+    const previousSnapshot = {
+      displayName: profile.displayName,
+      age: profile.age,
+      classLevel: profile.classLevel,
+      learningStyle: profile.learningStyle,
+      preferredSubjects: [...profile.preferredSubjects],
+    };
 
     setSaving(true);
     try {
@@ -107,16 +118,77 @@ export function ProfileSettingsPage({
 
       await onRefreshData();
       setSavedNotice('Profile settings saved. The AI Tutor will adapt right away.');
+
+      const hasChanges =
+        previousSnapshot.displayName !== cleanName ||
+        previousSnapshot.age !== parsedAge ||
+        previousSnapshot.classLevel !== classLevel.trim() ||
+        previousSnapshot.learningStyle !== learningStyle ||
+        JSON.stringify(previousSnapshot.preferredSubjects) !== JSON.stringify(preferredSubjects);
+
+      showToast({
+        key: 'profile-saved',
+        variant: 'success',
+        title: 'Profile preferences saved',
+        description: hasChanges
+          ? 'The AI Tutor will adapt to your updated settings.'
+          : 'Your preferences are up to date.',
+        actionLabel: hasChanges ? 'Undo' : undefined,
+        onAction: hasChanges
+          ? () => {
+              void (async () => {
+                try {
+                  await updateDoc(doc(db, 'users', profile.uid), {
+                    displayName: previousSnapshot.displayName,
+                    age: previousSnapshot.age,
+                    classLevel: previousSnapshot.classLevel,
+                    learningStyle: previousSnapshot.learningStyle,
+                    preferredSubjects: previousSnapshot.preferredSubjects,
+                    updatedAt: serverTimestamp(),
+                  });
+                  setDisplayName(previousSnapshot.displayName);
+                  setAgeInput(String(previousSnapshot.age));
+                  setClassLevel(previousSnapshot.classLevel);
+                  setLearningStyle(previousSnapshot.learningStyle);
+                  setPreferredSubjects(previousSnapshot.preferredSubjects);
+                  await onRefreshData();
+                  setSavedNotice('Reverted to your previous profile settings.');
+                  showToast({
+                    key: 'profile-reverted',
+                    variant: 'info',
+                    title: 'Previous preferences restored',
+                  });
+                } catch (undoErr) {
+                  const message = getFriendlyFirestoreMessage(undoErr);
+                  setError(message);
+                  showToast({
+                    key: 'profile-undo-error',
+                    variant: 'error',
+                    title: 'Could not undo profile changes',
+                    description: message,
+                  });
+                }
+              })();
+            }
+          : undefined,
+      });
     } catch (err) {
+      const msg = getFriendlyFirestoreMessage(err);
       if (isNetworkOrOfflineError(err)) {
-        setError(getFriendlyFirestoreMessage(err));
+        setError(msg);
       } else {
         try {
           handleFirestoreError(err, OperationType.UPDATE, `users/${profile.uid}`);
         } catch {
-          setError(getFriendlyFirestoreMessage(err));
+          setError(msg);
         }
       }
+      showToast({
+        key: 'profile-save-error',
+        variant: 'error',
+        title: 'Could not save preferences',
+        description: msg,
+      });
     } finally {
       setSaving(false);
     }
@@ -154,8 +226,13 @@ export function ProfileSettingsPage({
                 id="settings-name"
                 type="text"
                 value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
+                onChange={(e) => {
+                  setDisplayName(e.target.value);
+                  if (fieldErrors.displayName) setFieldErrors((prev) => ({...prev, displayName: ''}));
+                }}
                 maxLength={VALIDATION_LIMITS.displayNameMax}
+                aria-invalid={Boolean(fieldErrors.displayName)}
+                aria-describedby={fieldErrors.displayName ? 'settings-name-error' : undefined}
                 className={INPUT_CLASS}
               />
             </FormField>
@@ -173,7 +250,12 @@ export function ProfileSettingsPage({
                   min={VALIDATION_LIMITS.minAge}
                   max={VALIDATION_LIMITS.maxAge}
                   value={ageInput}
-                  onChange={(e) => setAgeInput(e.target.value)}
+                  onChange={(e) => {
+                    setAgeInput(e.target.value);
+                    if (fieldErrors.age) setFieldErrors((prev) => ({...prev, age: ''}));
+                  }}
+                  aria-invalid={Boolean(fieldErrors.age)}
+                  aria-describedby={fieldErrors.age ? 'settings-age-error' : undefined}
                   className={cn(INPUT_CLASS, 'tabular-nums')}
                 />
               </FormField>

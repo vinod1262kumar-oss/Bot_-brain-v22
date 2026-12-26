@@ -549,7 +549,7 @@ export interface ArenaPvpPlayerPublic {
   x: number;
   z: number;
   rotY: number;
-  anim: 'idle' | 'walk' | 'run' | 'defend' | 'jump' | 'intro' | 'attack_basic' | 'attack_super' | 'superpower_1' | 'superpower_2' | 'hit' | 'victory' | 'defeat';
+  anim: 'idle' | 'walk' | 'run' | 'defend' | 'jump' | 'landing' | 'bow_aim' | 'intro' | 'attack_basic' | 'attack_super' | 'superpower_1' | 'superpower_2' | 'superpower_3' | 'hit' | 'victory' | 'defeat';
   defending: boolean;
   connected: boolean;
   answeringQuestion: boolean;

@@ -1,12 +1,13 @@
 import React, {useEffect, useRef, useState} from 'react';
 import * as THREE from 'three';
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
-import {RoomEnvironment} from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {ChevronDown, ChevronUp, RotateCcw, SlidersHorizontal} from 'lucide-react';
+import {buildOutdoorColiseumEnvMap} from '@/src/lib/arena3d/pbrMaterials';
 import {
   buildArticulatedCharacter,
   type ArticulatedCharacterRig,
   type CharacterAnimState,
+  type CharacterModelLoadState,
 } from '@/src/lib/arena3d/characterRig3d';
 import {getArenaPerfProfile, scheduleAfterSoftwareDraw} from '@/src/lib/arena3d/perfConfig';
 import type {CharacterDefinition, EvolutionStageNumber} from '@/src/lib/characters';
@@ -27,6 +28,7 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
   const [autoOrbit, setAutoOrbit] = useState(false);
   const [isSwGl, setIsSwGl] = useState(false);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [modelState, setModelState] = useState<CharacterModelLoadState>({status: 'ready'});
   const [contextVersion, setContextVersion] = useState(0);
 
   const stageRef = useRef<EvolutionStageNumber>(stage);
@@ -92,12 +94,8 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
     scene.background = new THREE.Color('#081124');
     scene.fog = new THREE.Fog('#081124', 9.5, 22);
 
-    const pmrem = new THREE.PMREMGenerator(renderer);
-    const roomEnv = new RoomEnvironment();
-    const envTarget = pmrem.fromScene(roomEnv, 0.04);
-    roomEnv.dispose();
+    const envTarget = buildOutdoorColiseumEnvMap(renderer);
     scene.environment = envTarget.texture;
-    pmrem.dispose();
 
     const camera = new THREE.PerspectiveCamera(40, width / height, 0.1, 50);
     camera.position.set(0.45, 1.75, 4.1);
@@ -265,6 +263,11 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
         stage: st,
         auraHex: h.accentHex,
         castShadow: perf.shadowsEnabled,
+        onModelState: (nextState) => {
+          if (heroRef.current.id === h.id) {
+            setModelState(nextState);
+          }
+        },
       });
       heroRigRef.current = rig;
       heroAnchor.add(rig.root);
@@ -472,24 +475,43 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
 
   const triggerPreviewAnim = (anim: CharacterAnimState) => {
     setPreviewAnim(anim);
+    const isRam = hero.id === 'shri-ram';
     const dur =
-      anim === 'superpower_2'
-        ? 1.18
-        : anim === 'superpower_1'
-          ? 1.05
-          : anim === 'attack_super'
-            ? 0.8
-            : anim === 'attack_basic'
-              ? 0.56
-              : anim === 'jump'
-                ? 0.68
-                : anim === 'hit'
-                  ? 0.38
-                  : anim === 'defeat'
-                    ? 1.1
-                    : anim === 'victory'
-                      ? 4.0
-                      : 0;
+      anim === 'superpower_3'
+        ? 1.38
+        : anim === 'superpower_2'
+          ? isRam
+            ? 1.22
+            : 1.18
+          : anim === 'superpower_1'
+            ? isRam
+              ? 1.12
+              : 1.05
+            : anim === 'attack_super'
+              ? isRam
+                ? 0.88
+                : 0.8
+              : anim === 'attack_basic'
+                ? isRam
+                  ? 0.72
+                  : 0.56
+                : anim === 'jump'
+                  ? 0.68
+                  : anim === 'landing'
+                    ? 0.42
+                    : anim === 'intro'
+                      ? 1.2
+                      : anim === 'hit'
+                        ? isRam
+                          ? 0.4
+                          : 0.38
+                        : anim === 'defeat'
+                          ? isRam
+                            ? 1.15
+                            : 1.1
+                          : anim === 'victory'
+                            ? 4.0
+                            : 0;
     heroRigRef.current?.setAnimState(anim, dur);
   };
 
@@ -509,6 +531,30 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
             className="max-h-56 rounded-xl border border-[#F5C451]/50 object-contain"
           />
           <p className="mt-3 text-xs text-slate-300">{webglError}</p>
+        </div>
+      ) : null}
+
+      {/* Non-blocking 3D GLB Streaming / Error + Retry Banner (no backdrop-filter over WebGL) */}
+      {!webglError && modelState.status === 'loading' ? (
+        <div className="pointer-events-none absolute top-12 left-3 z-20 flex items-center gap-2 rounded-lg border border-amber-400/60 bg-[#081124]/94 px-3 py-1.5 text-[11px] font-bold text-amber-200 shadow-lg">
+          <span className="h-3 w-3 animate-spin rounded-full border-2 border-amber-300 border-t-transparent" />
+          <span>Loading {hero.name} 3D model...</span>
+        </div>
+      ) : null}
+
+      {!webglError && modelState.status === 'error' ? (
+        <div className="absolute inset-x-4 top-14 z-30 mx-auto flex max-w-sm flex-col items-center gap-2 rounded-xl border-2 border-rose-400 bg-[#1B0B14]/96 px-4 py-3 text-center shadow-2xl">
+          <p className="text-xs font-extrabold uppercase tracking-wider text-rose-200">
+            {hero.name} 3D Model Failed to Load
+          </p>
+          <p className="text-[11px] text-rose-100/90">{modelState.detail}</p>
+          <button
+            type="button"
+            onClick={() => heroRigRef.current?.retryModelLoad()}
+            className="cursor-pointer rounded-lg border border-amber-300 bg-amber-500 px-3 py-1 text-[11px] font-extrabold text-[#081124] hover:bg-amber-400"
+          >
+            Retry 3D Model
+          </button>
         </div>
       ) : null}
 
@@ -590,28 +636,48 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
               </div>
               <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-800 pt-2">
                 <span className="mr-1 text-[10px] font-bold uppercase text-slate-400">Pose:</span>
-                {(hero.id === 'bhima'
+                {(hero.id === 'shri-ram'
                   ? ([
                       ['idle', 'Idle'],
-                      ['walk', 'Walk (GLB)'],
-                      ['run', 'Run (GLB)'],
+                      ['walk', 'Walk'],
+                      ['run', 'Run'],
+                      ['intro', 'Intro'],
                       ['jump', 'Jump'],
-                      ['attack_basic', 'Attack'],
-                      ['attack_super', 'Heavy Attack'],
+                      ['landing', 'Landing'],
+                      ['bow_aim', 'Bow Aim'],
+                      ['attack_basic', 'Arrow Attack'],
+                      ['attack_super', 'Kodanda Shot'],
                       ['defend', 'Defend'],
                       ['hit', 'Hit'],
-                      ['superpower_1', 'Super 1'],
-                      ['superpower_2', 'Super 2'],
+                      ['superpower_1', 'Purple Divine Arrow'],
+                      ['superpower_2', 'Multi-Arrow Attack'],
+                      ['superpower_3', 'Cosmic Destruction'],
                       ['victory', 'Victory'],
                       ['defeat', 'Defeat'],
                     ] as const)
-                  : ([
-                      ['idle', 'Idle'],
-                      ['walk', 'Walk'],
-                      ['attack_basic', 'Attack'],
-                      ['attack_super', 'Superpower'],
-                      ['victory', 'Victory'],
-                    ] as const)
+                  : hero.id === 'bhima'
+                    ? ([
+                        ['idle', 'Idle'],
+                        ['walk', 'Walk (GLB)'],
+                        ['run', 'Run (GLB)'],
+                        ['jump', 'Jump'],
+                        ['landing', 'Landing'],
+                        ['attack_basic', 'Gada Attack'],
+                        ['attack_super', 'Heavy Slam'],
+                        ['defend', 'Defend'],
+                        ['hit', 'Hit'],
+                        ['superpower_1', 'Meteor Smash'],
+                        ['superpower_2', 'Thunder Attack'],
+                        ['victory', 'Victory'],
+                        ['defeat', 'Defeat'],
+                      ] as const)
+                    : ([
+                        ['idle', 'Idle'],
+                        ['walk', 'Walk'],
+                        ['attack_basic', 'Attack'],
+                        ['attack_super', 'Superpower'],
+                        ['victory', 'Victory'],
+                      ] as const)
                 ).map(([anim, label]) => (
                   <button
                     key={anim}
