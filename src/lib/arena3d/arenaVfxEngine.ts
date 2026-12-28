@@ -311,6 +311,50 @@ export function createArenaParticleSystem(
   }
   let smokeCursor = 0;
 
+  // --- 4b. Pooled additive glowing fire-core puffs for real fire inside explosions ---
+  const maxFire = Math.max(4, Math.min(18, Math.ceil(maxSmoke * 0.65)));
+  const fireSlots: SmokePuffSlot[] = [];
+  const fireMeshes: THREE.Mesh[] = [];
+  const fireMats: THREE.MeshBasicMaterial[] = [];
+
+  for (let i = 0; i < maxFire; i += 1) {
+    const mat = track(
+      new THREE.MeshBasicMaterial({
+        map: opts.smokeSprite,
+        color: '#FF9B26',
+        transparent: true,
+        opacity: 0,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      }),
+    );
+    const mesh = new THREE.Mesh(smokeGeo, mat);
+    mesh.visible = false;
+    mesh.frustumCulled = false;
+    mesh.renderOrder = 3;
+    group.add(mesh);
+    fireMats.push(mat);
+    fireMeshes.push(mesh);
+    fireSlots.push({
+      active: false,
+      age: 0,
+      maxAge: 0.42,
+      px: 0,
+      py: 0,
+      pz: 0,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      startScale: 0.4,
+      endScale: 1.5,
+      rot: 0,
+      spin: 0,
+      color: new THREE.Color('#FF9B26'),
+      baseOpacity: 0.85,
+    });
+  }
+  let fireCursor = 0;
+
   // --- 5. Instanced tumbling sandstone rock chips ---
   const maxDebris = Math.max(4, opts.maxDebrisChips);
   const debrisGeo = track(new THREE.DodecahedronGeometry(0.085, 0));
@@ -399,26 +443,28 @@ export function createArenaParticleSystem(
     tmpColor2.set(pal.secondary);
 
     const sparkCount =
-      intensity === 'superpower' ? 22 : intensity === 'heavy' ? 14 : intensity === 'dust' ? 0 : 9;
+      intensity === 'superpower' ? 28 : intensity === 'heavy' ? 18 : intensity === 'dust' ? 0 : 10;
     const smokeCount =
-      intensity === 'superpower' ? 6 : intensity === 'heavy' ? 4 : intensity === 'dust' ? 2 : 2;
+      intensity === 'superpower' ? 7 : intensity === 'heavy' ? 5 : intensity === 'dust' ? 2 : 2;
+    const fireCount =
+      intensity === 'superpower' ? 5 : intensity === 'heavy' ? 3 : intensity === 'dust' ? 0 : 1;
     const rockCount =
-      intensity === 'superpower' ? 8 : intensity === 'heavy' ? 5 : intensity === 'dust' ? 0 : 2;
+      intensity === 'superpower' ? 12 : intensity === 'heavy' ? 7 : intensity === 'dust' ? 0 : 3;
 
     // Sparks
     for (let i = 0; i < sparkCount; i += 1) {
       const slot = sparkSlots[sparkCursor];
       sparkCursor = (sparkCursor + 1) % maxSparks;
       const a = Math.random() * Math.PI * 2;
-      const spd = (intensity === 'superpower' ? 3.2 : 2.1) + Math.random() * 2.8;
+      const spd = (intensity === 'superpower' ? 3.5 : 2.3) + Math.random() * 3.1;
       slot.active = true;
       slot.age = 0;
-      slot.maxAge = 0.34 + Math.random() * 0.34;
+      slot.maxAge = 0.36 + Math.random() * 0.36;
       slot.px = worldPos.x + Math.cos(a) * 0.2;
       slot.py = Math.max(0.35, worldPos.y + 0.85 + (Math.random() - 0.5) * 0.55);
       slot.pz = worldPos.z + Math.sin(a) * 0.2;
       slot.vx = Math.cos(a) * spd;
-      slot.vy = 1.6 + Math.random() * (intensity === 'superpower' ? 3.8 : 2.4);
+      slot.vy = 1.8 + Math.random() * (intensity === 'superpower' ? 4.2 : 2.6);
       slot.vz = Math.sin(a) * spd;
       const useHot = i % 3 === 0;
       slot.r = useHot ? tmpColor.r : tmpColor2.r;
@@ -426,7 +472,32 @@ export function createArenaParticleSystem(
       slot.b = useHot ? tmpColor.b : tmpColor2.b;
     }
 
-    // Soft volumetric dust/smoke puffs (keep low & restrained so fighters never get obscured)
+    // Inner blazing fire-core puffs inside explosion smoke plumes
+    for (let i = 0; i < fireCount; i += 1) {
+      const slot = fireSlots[fireCursor];
+      const mat = fireMats[fireCursor];
+      fireCursor = (fireCursor + 1) % maxFire;
+      const a = (i / Math.max(1, fireCount)) * Math.PI * 2 + Math.random() * 0.5;
+      const dist = intensity === 'superpower' ? 0.36 : 0.16;
+      slot.active = true;
+      slot.age = 0;
+      slot.maxAge = intensity === 'superpower' ? 0.46 : 0.34;
+      slot.px = worldPos.x + Math.cos(a) * dist;
+      slot.py = Math.max(0.28, worldPos.y + 0.52 + (Math.random() - 0.5) * 0.2);
+      slot.pz = worldPos.z + Math.sin(a) * dist;
+      slot.vx = Math.cos(a) * (intensity === 'superpower' ? 1.1 : 0.55);
+      slot.vy = 0.75 + Math.random() * 0.55;
+      slot.vz = Math.sin(a) * (intensity === 'superpower' ? 1.1 : 0.55);
+      slot.startScale = intensity === 'superpower' ? 0.62 : 0.38;
+      slot.endScale = intensity === 'superpower' ? 2.15 : 1.35;
+      slot.rot = Math.random() * Math.PI * 2;
+      slot.spin = (Math.random() - 0.5) * 2.4;
+      slot.color.set(i % 2 === 0 ? '#FFF0B8' : '#FF7A18');
+      slot.baseOpacity = intensity === 'superpower' ? 0.92 : 0.78;
+      mat.color.copy(slot.color);
+    }
+
+    // Billowing volumetric dust/smoke puffs (rich dark soot mixed with warm ochre dust)
     for (let i = 0; i < smokeCount; i += 1) {
       const slot = smokeSlots[smokeCursor];
       const mat = smokeMats[smokeCursor];
@@ -435,20 +506,21 @@ export function createArenaParticleSystem(
       const dist = intensity === 'superpower' ? 0.55 : 0.28;
       slot.active = true;
       slot.age = 0;
-      slot.maxAge = intensity === 'superpower' ? 0.92 : 0.66;
+      slot.maxAge = intensity === 'superpower' ? 1.05 : 0.74;
       slot.px = worldPos.x + Math.cos(a) * dist;
-      slot.py = Math.max(0.18, worldPos.y + (intensity === 'dust' ? 0.2 : 0.48));
+      slot.py = Math.max(0.18, worldPos.y + (intensity === 'dust' ? 0.2 : 0.52));
       slot.pz = worldPos.z + Math.sin(a) * dist;
       slot.vx = Math.cos(a) * (intensity === 'superpower' ? 1.55 : 0.95);
-      slot.vy = intensity === 'superpower' ? 0.95 + Math.random() * 0.55 : 0.52 + Math.random() * 0.35;
+      slot.vy = intensity === 'superpower' ? 1.12 + Math.random() * 0.65 : 0.58 + Math.random() * 0.38;
       slot.vz = Math.sin(a) * (intensity === 'superpower' ? 1.55 : 0.95);
-      slot.startScale = intensity === 'superpower' ? 0.72 : 0.45;
-      slot.endScale = intensity === 'superpower' ? 2.55 : intensity === 'dust' ? 1.4 : 1.75;
+      slot.startScale = intensity === 'superpower' ? 0.78 : 0.48;
+      slot.endScale = intensity === 'superpower' ? 2.75 : intensity === 'dust' ? 1.45 : 1.85;
       slot.rot = Math.random() * Math.PI * 2;
       slot.spin = (Math.random() - 0.5) * 1.4;
-      const tintedMagic = intensity === 'superpower' && i % 2 === 0;
-      slot.color.set(tintedMagic ? pal.smoke : '#C89F6B');
-      slot.baseOpacity = intensity === 'superpower' ? 0.48 : 0.36;
+      const soot = (intensity === 'superpower' || intensity === 'heavy') && i % 3 === 1;
+      const tintedMagic = intensity === 'superpower' && i % 3 === 0;
+      slot.color.set(soot ? '#3B2F28' : tintedMagic ? pal.smoke : '#C89F6B');
+      slot.baseOpacity = intensity === 'superpower' ? 0.56 : 0.42;
       mat.color.copy(slot.color);
     }
 
@@ -591,6 +663,37 @@ export function createArenaParticleSystem(
       mesh.rotateZ(slot.rot);
       mesh.scale.setScalar(slot.startScale + (slot.endScale - slot.startScale) * easeOut);
       mat.opacity = Math.sin(t * Math.PI) * slot.baseOpacity * (1 - t * 0.45);
+    }
+
+    // 4b. Additive glowing inner fire-core puffs
+    for (let i = 0; i < maxFire; i += 1) {
+      const slot = fireSlots[i];
+      if (!slot.active) continue;
+      const mesh = fireMeshes[i];
+      const mat = fireMats[i];
+      slot.age += safeDt;
+      if (slot.age >= slot.maxAge) {
+        slot.active = false;
+        mesh.visible = false;
+        mat.opacity = 0;
+        continue;
+      }
+      const t = slot.age / slot.maxAge;
+      const easeOut = 1 - (1 - t) * (1 - t);
+      slot.vx *= Math.max(0, 1 - safeDt * 2.5);
+      slot.vz *= Math.max(0, 1 - safeDt * 2.5);
+      slot.px += slot.vx * safeDt;
+      slot.py += slot.vy * safeDt;
+      slot.pz += slot.vz * safeDt;
+      slot.rot += slot.spin * safeDt;
+
+      mesh.visible = true;
+      mesh.position.set(slot.px, slot.py, slot.pz);
+      mesh.lookAt(cameraPos);
+      mesh.rotateZ(slot.rot);
+      mesh.scale.setScalar(slot.startScale + (slot.endScale - slot.startScale) * easeOut);
+      // Hot yellow-white flash rapidly cools into burning deep orange
+      mat.opacity = Math.pow(1 - t, 1.35) * slot.baseOpacity;
     }
 
     // 5. Instanced tumbling sandstone rock chips

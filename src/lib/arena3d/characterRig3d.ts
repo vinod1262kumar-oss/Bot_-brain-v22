@@ -1,8 +1,8 @@
 import * as THREE from 'three';
 import type {ArenaAbilitySlot} from '@/src/lib/types';
 import {
-  CHARACTER_GLB_MANIFEST,
   disposeClonedGlbInstance,
+  getEffectiveHeroGlbConfig,
   getGlbFailure,
   hasEmbeddedWeaponNode,
   instantiateClonedGlbCharacter,
@@ -20,7 +20,11 @@ import {
   createBhimaSuperpowerVfx,
   type SuperpowerVfxHandle,
 } from './bhimaProceduralAnim';
-import {applyProceduralMaterialClass} from './pbrMaterials';
+import {buildSculptedBhimaHero, type SculptedBhimaJoints} from './bhimaHeroMesh';
+import {
+  applyProceduralErosionToGeometry,
+  createHeroErosionPbrMaterial,
+} from './proceduralErosionPbr';
 import {
   SHRI_RAM_CLIP_SPECS,
   attachShriRamBowAndArrowController,
@@ -59,7 +63,7 @@ export interface HeroAppearanceSpec {
   capeHex: string;
   hairHex: string;
   tilakStyle: 'vaishnava' | 'bindi' | 'tripundra' | 'warrior' | 'none';
-  weaponKind: 'bow' | 'gada' | 'chakra' | 'sword' | 'trident' | 'construct';
+  weaponKind: 'bow' | 'gada' | 'chakra' | 'sword' | 'trident' | 'axe' | 'construct';
   scaleFactor: number;
   chestBreadth?: number;
   hasTripleCrown?: boolean;
@@ -71,6 +75,7 @@ export interface HeroAppearanceSpec {
   hasTopknot?: boolean;
   hasFlute?: boolean;
   hasKavachArmor?: boolean;
+  hasWings?: boolean;
 }
 
 const HERO_APPEARANCES: Record<string, HeroAppearanceSpec> = {
@@ -204,6 +209,142 @@ const HERO_APPEARANCES: Record<string, HeroAppearanceSpec> = {
     scaleFactor: 1.09,
     chestBreadth: 1.14,
     hasTripleCrown: true,
+    hasMustache: true,
+  },
+  // Expanded 10-Hero Roster (present & upcoming mythological warriors)
+  duryodhana: {
+    skinHex: '#D89A68',
+    armorPrimaryHex: '#7C2D12',
+    armorSecondaryHex: '#F5C451',
+    dhotiHex: '#991B1B',
+    capeHex: '#7F1D1D',
+    hairHex: '#181412',
+    tilakStyle: 'warrior',
+    weaponKind: 'gada',
+    scaleFactor: 1.09,
+    chestBreadth: 1.18,
+    hasMustache: true,
+    hasKavachArmor: true,
+  },
+  yudhishthira: {
+    skinHex: '#E5B486',
+    armorPrimaryHex: '#0284C7',
+    armorSecondaryHex: '#FACC15',
+    dhotiHex: '#0369A1',
+    capeHex: '#0C4A6E',
+    hairHex: '#1C1917',
+    tilakStyle: 'vaishnava',
+    weaponKind: 'trident',
+    scaleFactor: 1.02,
+    hasMustache: true,
+    hasTopknot: true,
+  },
+  indrajit: {
+    skinHex: '#C58A62',
+    armorPrimaryHex: '#581C87',
+    armorSecondaryHex: '#C084FC',
+    dhotiHex: '#4C1D95',
+    capeHex: '#2E1065',
+    hairHex: '#0F0E13',
+    tilakStyle: 'tripundra',
+    weaponKind: 'bow',
+    scaleFactor: 1.05,
+    chestBreadth: 1.08,
+    hasMustache: true,
+  },
+  sugriva: {
+    skinHex: '#CF844E',
+    armorPrimaryHex: '#D97706',
+    armorSecondaryHex: '#FBBF24',
+    dhotiHex: '#B45309',
+    capeHex: '#92400E',
+    hairHex: '#2A1810',
+    tilakStyle: 'bindi',
+    weaponKind: 'gada',
+    scaleFactor: 1.04,
+    chestBreadth: 1.12,
+    hasTail: true,
+  },
+  angada: {
+    skinHex: '#C98350',
+    armorPrimaryHex: '#B45309',
+    armorSecondaryHex: '#F59E0B',
+    dhotiHex: '#78350F',
+    capeHex: '#92400E',
+    hairHex: '#24140D',
+    tilakStyle: 'warrior',
+    weaponKind: 'gada',
+    scaleFactor: 1.0,
+    chestBreadth: 1.06,
+    hasTail: true,
+  },
+  parashurama: {
+    skinHex: '#DEB082',
+    armorPrimaryHex: '#047857',
+    armorSecondaryHex: '#34D399',
+    dhotiHex: '#EA580C',
+    capeHex: '#064E3B',
+    hairHex: '#1C1917',
+    tilakStyle: 'tripundra',
+    weaponKind: 'axe',
+    scaleFactor: 1.06,
+    chestBreadth: 1.14,
+    hasBeard: true,
+    hasMustache: true,
+    hasTopknot: true,
+  },
+  dronacharya: {
+    skinHex: '#E6BC98',
+    armorPrimaryHex: '#92400E',
+    armorSecondaryHex: '#FBBF24',
+    dhotiHex: '#F59E0B',
+    capeHex: '#78350F',
+    hairHex: '#E2E8F0',
+    tilakStyle: 'tripundra',
+    weaponKind: 'bow',
+    scaleFactor: 1.01,
+    hasBeard: true,
+    hasMustache: true,
+    hasTopknot: true,
+  },
+  kumbhakarna: {
+    skinHex: '#9A6E58',
+    armorPrimaryHex: '#7F1D1D',
+    armorSecondaryHex: '#F97316',
+    dhotiHex: '#450A0A',
+    capeHex: '#7C2D12',
+    hairHex: '#111827',
+    tilakStyle: 'tripundra',
+    weaponKind: 'gada',
+    scaleFactor: 1.24,
+    chestBreadth: 1.32,
+    hasBeard: true,
+    hasMustache: true,
+    hasHorns: true,
+  },
+  jatayu: {
+    skinHex: '#C47D4A',
+    armorPrimaryHex: '#C2410C',
+    armorSecondaryHex: '#FDBA74',
+    dhotiHex: '#9A3412',
+    capeHex: '#7C2D12',
+    hairHex: '#78350F',
+    tilakStyle: 'warrior',
+    weaponKind: 'sword',
+    scaleFactor: 1.03,
+    chestBreadth: 1.08,
+    hasWings: true,
+  },
+  vibhishana: {
+    skinHex: '#D59C70',
+    armorPrimaryHex: '#0369A1',
+    armorSecondaryHex: '#38BDF8',
+    dhotiHex: '#075985',
+    capeHex: '#0C4A6E',
+    hairHex: '#18181B',
+    tilakStyle: 'vaishnava',
+    weaponKind: 'sword',
+    scaleFactor: 1.02,
     hasMustache: true,
   },
   // AI Guardian Constructs
@@ -403,61 +544,34 @@ export function buildArticulatedCharacter(
 
   const faceTex = track(createHeroFaceTexture(spec));
   const isVedicAutomatonInit = characterId === 'ai-vedic-automaton';
+  // Every present & future procedural character uses full MeshPhysicalMaterial procedural erosion PBR maps
   const skinMat = track(
-    applyProceduralMaterialClass(
-      new THREE.MeshStandardMaterial({color: spec.skinHex, roughness: 0.62}),
-      isVedicAutomatonInit ? 'metal' : 'skin',
-    ),
+    createHeroErosionPbrMaterial(isVedicAutomatonInit ? 'iron' : 'skin', spec.skinHex),
   );
-  const headFaceMat = track(new THREE.MeshStandardMaterial({map: faceTex, roughness: 0.56}));
+  const headFaceMat = track(
+    createHeroErosionPbrMaterial('skin', '#FFFFFF', {
+      map: faceTex,
+      roughness: 0.56,
+      normalScale: new THREE.Vector2(0.28, 0.28),
+    }),
+  );
   const primaryMat = track(
-    applyProceduralMaterialClass(
-      new THREE.MeshStandardMaterial({
-        color: spec.armorPrimaryHex,
-        roughness: 0.42,
-        metalness: spec.hasKavachArmor ? 0.68 : 0.3,
-      }),
-      spec.hasKavachArmor || isVedicAutomatonInit ? 'metal' : 'fabric',
+    createHeroErosionPbrMaterial(
+      spec.hasKavachArmor || isVedicAutomatonInit ? 'bronze' : 'fabric',
+      spec.armorPrimaryHex,
     ),
   );
   const dhotiMat = track(
-    applyProceduralMaterialClass(
-      new THREE.MeshStandardMaterial({
-        color: spec.dhotiHex,
-        roughness: 0.68,
-        metalness: 0.08,
-      }),
-      'fabric',
-    ),
+    createHeroErosionPbrMaterial('fabric', spec.dhotiHex),
   );
   const goldMat = track(
-    applyProceduralMaterialClass(
-      new THREE.MeshStandardMaterial({
-        color: spec.armorSecondaryHex,
-        roughness: 0.25,
-        metalness: 0.84,
-      }),
-      'gold',
-    ),
+    createHeroErosionPbrMaterial('gold', spec.armorSecondaryHex),
   );
   const capeMat = track(
-    applyProceduralMaterialClass(
-      new THREE.MeshStandardMaterial({
-        color: spec.capeHex,
-        roughness: 0.7,
-        side: THREE.DoubleSide,
-      }),
-      'fabric',
-    ),
+    createHeroErosionPbrMaterial('fabric', spec.capeHex, {side: THREE.DoubleSide}),
   );
   const hairMat = track(
-    applyProceduralMaterialClass(
-      new THREE.MeshStandardMaterial({
-        color: spec.hairHex,
-        roughness: 0.72,
-      }),
-      'hair',
-    ),
+    createHeroErosionPbrMaterial('hair', spec.hairHex),
   );
 
   const root = new THREE.Group();
@@ -506,15 +620,34 @@ export function buildArticulatedCharacter(
       Number((navigator as {deviceMemory?: number}).deviceMemory) <= 4) ||
       window.innerWidth < 768);
 
-  const glbCfg = CHARACTER_GLB_MANIFEST[characterId];
+  const glbCfg = getEffectiveHeroGlbConfig(characterId);
+  const useSculptedBhima = characterId === 'bhima' && !glbCfg?.isCustomUpload;
   let modelLoadState: CharacterModelLoadState =
-    !glbCfg || isGlbCached(characterId) ? {status: 'ready'} : {status: 'loading'};
+    useSculptedBhima || !glbCfg || isGlbCached(characterId) ? {status: 'ready'} : {status: 'loading'};
   const notifyModelState = (nextState: CharacterModelLoadState) => {
     modelLoadState = nextState;
     onModelStateCb?.(nextState);
   };
   if (onModelStateCb) {
     onModelStateCb(modelLoadState);
+  }
+  if (useSculptedBhima) {
+    glbAnimSources = {
+      idle: 'procedural_temporary',
+      walk: 'procedural_temporary',
+      run: 'procedural_temporary',
+      intro: 'procedural_temporary',
+      attack_basic: 'procedural_temporary',
+      attack_super: 'procedural_temporary',
+      superpower_1: 'procedural_temporary',
+      superpower_2: 'procedural_temporary',
+      jump: 'procedural_temporary',
+      landing: 'procedural_temporary',
+      defend: 'procedural_temporary',
+      hit: 'procedural_temporary',
+      victory: 'procedural_temporary',
+      defeat: 'procedural_temporary',
+    };
   }
 
   // Eagerly attach character-specific strictly superpower-gated VFX groups on root
@@ -794,7 +927,7 @@ export function buildArticulatedCharacter(
       });
   };
 
-  if (glbCfg) {
+  if (glbCfg && !useSculptedBhima) {
     startGlbLoad(false);
   }
 
@@ -860,8 +993,16 @@ export function buildArticulatedCharacter(
   bodyJumpGroup.visible = !requiresGlbOnly;
   root.add(bodyJumpGroup);
 
+  // Dedicated custom-designed sculpted 3D Bhim G hero (replaces generic primitive silhouette when no custom GLB is uploaded)
+  let sculptedBhima: SculptedBhimaJoints | null = null;
+  if (useSculptedBhima) {
+    sculptedBhima = buildSculptedBhimaHero(castShadow);
+    bodyJumpGroup.add(sculptedBhima.pelvis);
+  }
+
   const pelvis = new THREE.Group();
   pelvis.position.y = 0.96;
+  pelvis.visible = !useSculptedBhima;
   bodyJumpGroup.add(pelvis);
 
   const pelvisMesh = new THREE.Mesh(
@@ -900,6 +1041,33 @@ export function buildArticulatedCharacter(
     tailTip.position.set(0, 0.44, -0.45);
     tailGroup.add(tailBase, tailTip);
     pelvis.add(tailGroup);
+  }
+
+  // Optional Feathered Divine Wings for Jatayu
+  let wingsGroup: THREE.Group | null = null;
+  if (spec.hasWings) {
+    wingsGroup = new THREE.Group();
+    wingsGroup.position.set(0, 0.42, -0.18);
+    const wingMat = track(
+      createHeroErosionPbrMaterial('feather', spec.armorSecondaryHex, {
+        side: THREE.DoubleSide,
+      }),
+    );
+    for (const side of [-1, 1] as const) {
+      const wing = new THREE.Group();
+      wing.position.set(side * 0.24, 0, 0);
+      for (let f = 0; f < 5; f += 1) {
+        const feather = new THREE.Mesh(
+          track(new THREE.BoxGeometry(0.11, 0.56 - f * 0.06, 0.018)),
+          wingMat,
+        );
+        feather.position.set(side * (0.14 + f * 0.1), 0.12 - f * 0.05, -f * 0.02);
+        feather.rotation.z = side * -(0.45 + f * 0.22);
+        wing.add(feather);
+      }
+      wingsGroup.add(wing);
+    }
+    // Attached onto torso after torso creation below via torso.add(wingsGroup)
   }
 
   // Optional Bansuri Flute on Krishna's belt
@@ -977,6 +1145,9 @@ export function buildArticulatedCharacter(
   cape.position.set(0, 0.04, -0.21);
   cape.rotation.x = 0.12;
   torso.add(cape);
+  if (wingsGroup) {
+    torso.add(wingsGroup);
+  }
 
   // Head + Hair + Crown Group
   const headGroup = new THREE.Group();
@@ -1159,11 +1330,15 @@ export function buildArticulatedCharacter(
     arrowFletch.position.set(0.25, 0.63, -0.21);
     torso.add(quiver, arrowFletch);
   } else if (spec.weaponKind === 'gada') {
-    const shaft = new THREE.Mesh(track(new THREE.CylinderGeometry(0.036, 0.03, 0.78, 8)), goldMat);
+    const shaft = new THREE.Mesh(track(new THREE.CylinderGeometry(0.036, 0.03, 0.78, 10)), goldMat);
     shaft.position.y = 0.32;
-    const headBall = new THREE.Mesh(track(new THREE.SphereGeometry(0.17, 12, 10)), goldMat);
+    const gadaBallGeo = applyProceduralErosionToGeometry(
+      new THREE.SphereGeometry(0.17, 16, 14),
+      {amplitude: 0.008, frequency: 18, seed: 503, cavityAo: false},
+    );
+    const headBall = new THREE.Mesh(track(gadaBallGeo), goldMat);
     headBall.position.y = 0.74;
-    const crownSpike = new THREE.Mesh(track(new THREE.ConeGeometry(0.06, 0.16, 6)), goldMat);
+    const crownSpike = new THREE.Mesh(track(new THREE.ConeGeometry(0.06, 0.16, 8)), goldMat);
     crownSpike.position.y = 0.94;
     handR.rotation.x = Math.PI * 0.42;
     handR.add(shaft, headBall, crownSpike);
@@ -1190,6 +1365,29 @@ export function buildArticulatedCharacter(
     centerSpike.position.y = 1.22;
     handR.rotation.x = Math.PI * 0.32;
     handR.add(pole, fork, centerSpike);
+  } else if (spec.weaponKind === 'axe') {
+    // Divine Parashu battle-axe with procedurally eroded bronze-gold crescent blade
+    const axeShaft = new THREE.Mesh(track(new THREE.CylinderGeometry(0.026, 0.024, 1.28, 10)), goldMat);
+    axeShaft.position.y = 0.42;
+    const bladeShape = new THREE.Shape();
+    bladeShape.moveTo(0, 0.16);
+    bladeShape.quadraticCurveTo(0.28, 0.22, 0.34, 0.0);
+    bladeShape.quadraticCurveTo(0.28, -0.22, 0, -0.16);
+    bladeShape.closePath();
+    const bladeGeo = applyProceduralErosionToGeometry(
+      new THREE.ExtrudeGeometry(bladeShape, {
+        depth: 0.032,
+        bevelEnabled: true,
+        bevelSegments: 2,
+        bevelSize: 0.008,
+        bevelThickness: 0.008,
+      }),
+      {amplitude: 0.004, frequency: 22, seed: 313, cavityAo: false},
+    );
+    const axeBlade = new THREE.Mesh(track(bladeGeo), goldMat);
+    axeBlade.position.set(0.02, 0.94, -0.016);
+    handR.rotation.x = Math.PI * 0.36;
+    handR.add(axeShaft, axeBlade);
   } else if (spec.weaponKind === 'sword' || spec.weaponKind === 'construct') {
     const blade = new THREE.Mesh(track(new THREE.BoxGeometry(0.06, 0.94, 0.12)), goldMat);
     blade.position.y = 0.45;
@@ -1414,7 +1612,8 @@ export function buildArticulatedCharacter(
     }
 
     if (superpowerVfx) {
-      superpowerVfx.update(safeDt, glbRightHandSocket, targetWorldPos);
+      const handAnchorForVfx = glbRightHandSocket ?? sculptedBhima?.weaponTip ?? handR;
+      superpowerVfx.update(safeDt, handAnchorForVfx, targetWorldPos);
     }
     if (shriRamVfx) {
       shriRamVfx.update(safeDt, glbLeftHandSocket, glbRightHandSocket, targetWorldPos);
@@ -1501,8 +1700,8 @@ export function buildArticulatedCharacter(
         const breath = Math.sin(elapsedSec * 2.8);
         pY = 0.96 + Math.max(0, breath) * 0.018;
         torsoX = 0.03 + breath * 0.025;
-        headX = -0.02 - breath * 0.02;
-        headY = Math.sin(elapsedSec * 1.1) * 0.08;
+        headX = 0;
+        headY = 0;
         hLx = -0.04;
         kLx = 0.08;
         hRx = -0.04;
@@ -1528,8 +1727,8 @@ export function buildArticulatedCharacter(
         torsoX = isRun ? 0.2 : 0.07;
         torsoY = -strideL * (isRun ? 0.16 : 0.09);
         torsoZ = strideL * (isRun ? 0.04 : 0.02);
-        headX = -torsoX * 0.65;
-        headY = -torsoY * 0.85;
+        headX = 0;
+        headY = 0;
         sLx = -strideL * amp * 0.72;
         sRx = -strideR * amp * 0.72;
         eLx = isRun ? -0.95 : -0.52;
@@ -1557,8 +1756,8 @@ export function buildArticulatedCharacter(
         const p = Math.min(1, stateElapsed / 1.1);
         const wave = Math.sin(p * Math.PI);
         torsoY = wave * 0.3;
-        headY = -wave * 0.2;
-        headX = -wave * 0.08;
+        headY = 0;
+        headX = 0;
         sRx = -1.95 * wave;
         sRz = -0.48;
         eRx = -0.35;
@@ -1653,8 +1852,8 @@ export function buildArticulatedCharacter(
         const bounce = Math.abs(Math.sin(elapsedSec * 3.8));
         const crouch = 1 - bounce;
         torsoX = -0.08 * bounce;
-        headX = -0.06;
-        headY = Math.sin(elapsedSec * 1.9) * 0.12;
+        headX = 0;
+        headY = 0;
         sRx = -2.28 + Math.sin(elapsedSec * 3.8) * 0.14;
         sLx = -2.12 - Math.sin(elapsedSec * 3.8) * 0.14;
         sRz = -0.34;
@@ -1925,10 +2124,85 @@ export function buildArticulatedCharacter(
         pelvis.position.y = Math.max(0.22, -actualMinFootY);
       }
     }
+
+    // Mirror damped skeletal pose onto custom-designed sculpted 3D Bhim G rig
+    if (sculptedBhima) {
+      const pelvisOffsetY = pelvis.position.y - 0.96;
+      sculptedBhima.pelvis.position.y =
+        animState === 'defeat'
+          ? Math.max(0.22, sculptedBhima.restPelvisY + pelvisOffsetY)
+          : Math.max(0.55, sculptedBhima.restPelvisY + pelvisOffsetY);
+      sculptedBhima.pelvis.rotation.x = pelvis.rotation.x;
+      sculptedBhima.pelvis.rotation.z = pelvis.rotation.z;
+      sculptedBhima.torso.rotation.copy(torso.rotation);
+      const targetHeadPitch = animState === 'hit' ? -0.14 : animState === 'defeat' ? -0.08 : 0;
+      sculptedBhima.headGroup.rotation.x = THREE.MathUtils.damp(
+        sculptedBhima.headGroup.rotation.x,
+        targetHeadPitch,
+        12,
+        safeDt,
+      );
+      sculptedBhima.headGroup.rotation.y = THREE.MathUtils.damp(
+        sculptedBhima.headGroup.rotation.y,
+        0,
+        12,
+        safeDt,
+      );
+      sculptedBhima.shoulderL.rotation.copy(shoulderL.rotation);
+      sculptedBhima.elbowL.rotation.copy(elbowL.rotation);
+      sculptedBhima.shoulderR.rotation.copy(shoulderR.rotation);
+      sculptedBhima.elbowR.rotation.copy(elbowR.rotation);
+      sculptedBhima.hipL.rotation.copy(hipL.rotation);
+      sculptedBhima.kneeL.rotation.copy(kneeL.rotation);
+      sculptedBhima.hipR.rotation.copy(hipR.rotation);
+      sculptedBhima.kneeR.rotation.copy(kneeR.rotation);
+      // Dynamic billowing cape physics driven by motion speed
+      const capeLift =
+        animState === 'run'
+          ? 0.42 + Math.sin(elapsedSec * 9.5) * 0.1
+          : animState === 'walk'
+            ? 0.2 + Math.sin(elapsedSec * 5.8) * 0.06
+            : animState === 'attack_super' || isSuperpowerState(animState)
+              ? 0.52 + Math.sin(elapsedSec * 12) * 0.12
+              : 0.08 + Math.sin(elapsedSec * 2.1) * 0.04;
+      sculptedBhima.capeGroup.rotation.x = THREE.MathUtils.damp(
+        sculptedBhima.capeGroup.rotation.x,
+        capeLift,
+        7,
+        safeDt,
+      );
+      // Energize Bhima's Gada rune band during heavy strikes & superpowers
+      const targetGlow = isSuperpowerState(animState)
+        ? 2.8 + Math.sin(elapsedSec * 18) * 0.5
+        : animState === 'attack_super'
+          ? 1.9
+          : 0.55 + Math.sin(elapsedSec * 2.6) * 0.18;
+      sculptedBhima.gadaGlowMat.emissiveIntensity = THREE.MathUtils.damp(
+        sculptedBhima.gadaGlowMat.emissiveIntensity,
+        targetGlow,
+        10,
+        safeDt,
+      );
+      if (sculptedBhima.headAnchor.parent !== headAnchor.parent) {
+        headAnchor.position.copy(sculptedBhima.headAnchor.position);
+        sculptedBhima.headGroup.add(headAnchor);
+      }
+    }
+
+    if (wingsGroup && animState !== 'defeat') {
+      wingsGroup.rotation.x = Math.sin(elapsedSec * (animState === 'run' ? 11 : 3.2)) * 0.14;
+    }
   };
 
   const dispose = () => {
     disposed = true;
+    if (sculptedBhima) {
+      if (sculptedBhima.pelvis.parent) {
+        sculptedBhima.pelvis.parent.remove(sculptedBhima.pelvis);
+      }
+      sculptedBhima.dispose();
+      sculptedBhima = null;
+    }
     if (defeatVfx.group.parent) {
       defeatVfx.group.parent.remove(defeatVfx.group);
     }
@@ -2006,6 +2280,10 @@ export function buildArticulatedCharacter(
     getWeaponTipWorldPos: (out: THREE.Vector3) => {
       if (glbRightHandSocket) {
         glbRightHandSocket.getWorldPosition(out);
+        return true;
+      }
+      if (sculptedBhima?.weaponTip) {
+        sculptedBhima.weaponTip.getWorldPosition(out);
         return true;
       }
       if (handR) {

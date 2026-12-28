@@ -4,6 +4,7 @@
  */
 
 import * as THREE from 'three';
+import {applyUniversalGlbErosionEnhancement} from './proceduralErosionPbr';
 
 /**
  * Shared procedural PBR texture suite, outdoor coliseum PMREM environment generator,
@@ -866,6 +867,7 @@ export function getSharedSmokeSprite(): THREE.Texture {
  */
 export function enhanceGlbCharacterMaterials(root: THREE.Group, heroId: string): void {
   const detailMaps = getSharedCharacterDetailMaps();
+  applyUniversalGlbErosionEnhancement(root, heroId);
 
   root.traverse((obj) => {
     const mesh = obj as THREE.Mesh;
@@ -876,8 +878,6 @@ export function enhanceGlbCharacterMaterials(root: THREE.Group, heroId: string):
       const mat = raw as THREE.MeshStandardMaterial;
       if (!mat || !('isMeshStandardMaterial' in mat)) return;
 
-      // Materials carrying a metallicRoughnessMap use metalness=1, roughness=1 as glTF multipliers;
-      // never classify them as bare gold/metal or clamp their roughness/metalness scalars.
       const hasMrTexture = Boolean(mat.roughnessMap || mat.metalnessMap);
       const isGoldWeaponMat =
         !hasMrTexture &&
@@ -885,30 +885,23 @@ export function enhanceGlbCharacterMaterials(root: THREE.Group, heroId: string):
 
       if (heroId === 'shri-ram') {
         if (isGoldWeaponMat) {
-          mat.envMapIntensity = 1.45;
+          mat.envMapIntensity = 1.5;
           mat.roughness = Math.min(mat.roughness, 0.28);
           mat.metalness = Math.max(mat.metalness, 0.86);
         } else {
-          // Preserve Shri Ram's authored normalMap and refine light response
-          mat.envMapIntensity = 1.12;
+          mat.envMapIntensity = 1.16;
           if (mat.normalMap) {
             mat.normalScale.set(1.12, 1.12);
           }
         }
       } else if (heroId === 'bhima') {
-        // bhima.glb BakedMaterial ships without a normalMap; add subtle non-destructive micro-relief
-        mat.envMapIntensity = 1.18;
+        mat.envMapIntensity = 1.24;
         if (!mat.normalMap) {
           mat.normalMap = detailMaps.glbMicroNormal;
-          mat.normalScale.set(0.32, 0.32);
+          mat.normalScale.set(0.36, 0.36);
         }
       } else {
-        // Future GLB heroes inherit the same calibrated PBR response automatically
-        mat.envMapIntensity = isGoldWeaponMat ? 1.4 : 1.15;
-        if (!mat.normalMap) {
-          mat.normalMap = isGoldWeaponMat ? detailMaps.metalNormal : detailMaps.glbMicroNormal;
-          mat.normalScale.set(isGoldWeaponMat ? 0.55 : 0.32, isGoldWeaponMat ? 0.55 : 0.32);
-        }
+        mat.envMapIntensity = isGoldWeaponMat ? 1.48 : 1.18;
       }
 
       mat.needsUpdate = true;

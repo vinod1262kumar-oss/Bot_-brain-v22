@@ -27,6 +27,21 @@ import {
 } from './src/lib/phase3Catalog.ts';
 import {attachArenaMultiplayer, buildPvpStatsPayload} from './server/arenaMultiplayer.ts';
 import {
+  ASSET_LIMITS,
+  BUILTIN_HERO_MODEL_PATHS,
+  atomicWriteFile,
+  buildAssetManifestResponse,
+  deleteCustomAsset,
+  findCustomAssetById,
+  getCustomAssetFilePath,
+  getMimeTypeForFilename,
+  isSafeAssetId,
+  resolveStaticAssetFile,
+  sanitizeRelativeSubpath,
+  storeUploadedImage,
+  storeUploadedModelBundle,
+} from './server/assetPipeline.ts';
+import {
   ArenaQuestionPreparationManager,
   buildQuestionHistoryEntry,
   hashNormalizedQuestion,
@@ -922,6 +937,16 @@ const SERVER_HERO_ROSTER: ServerHeroConfig[] = [
   {id: 'bhishma', name: 'Bhishma Pitamah', rarity: 'Rare', hp: 200, minLevel: 4, minChallengesCompleted: 2, minHighScoreQuizzes: 0, minWeeklyGoalsClaimed: 0},
   {id: 'ghatotkacha', name: 'Ghatotkacha', rarity: 'Rare', hp: 200, minLevel: 6, minChallengesCompleted: 3, minHighScoreQuizzes: 1, minWeeklyGoalsClaimed: 0},
   {id: 'ravana', name: 'Ravana', rarity: 'Legendary', hp: 200, minLevel: 16, minChallengesCompleted: 10, minHighScoreQuizzes: 0, minWeeklyGoalsClaimed: 0},
+  {id: 'duryodhana', name: 'Duryodhana', rarity: 'Epic', hp: 200, minLevel: 8, minChallengesCompleted: 4, minHighScoreQuizzes: 1, minWeeklyGoalsClaimed: 0},
+  {id: 'yudhishthira', name: 'Yudhishthira', rarity: 'Epic', hp: 200, minLevel: 10, minChallengesCompleted: 5, minHighScoreQuizzes: 2, minWeeklyGoalsClaimed: 0},
+  {id: 'indrajit', name: 'Indrajit', rarity: 'Legendary', hp: 200, minLevel: 15, minChallengesCompleted: 9, minHighScoreQuizzes: 3, minWeeklyGoalsClaimed: 0},
+  {id: 'sugriva', name: 'Sugriva', rarity: 'Rare', hp: 200, minLevel: 5, minChallengesCompleted: 2, minHighScoreQuizzes: 0, minWeeklyGoalsClaimed: 0},
+  {id: 'angada', name: 'Angada', rarity: 'Rare', hp: 200, minLevel: 7, minChallengesCompleted: 3, minHighScoreQuizzes: 0, minWeeklyGoalsClaimed: 0},
+  {id: 'parashurama', name: 'Parashurama', rarity: 'Legendary', hp: 200, minLevel: 19, minChallengesCompleted: 14, minHighScoreQuizzes: 4, minWeeklyGoalsClaimed: 1},
+  {id: 'dronacharya', name: 'Dronacharya', rarity: 'Epic', hp: 200, minLevel: 12, minChallengesCompleted: 6, minHighScoreQuizzes: 2, minWeeklyGoalsClaimed: 0},
+  {id: 'kumbhakarna', name: 'Kumbhakarna', rarity: 'Epic', hp: 200, minLevel: 14, minChallengesCompleted: 8, minHighScoreQuizzes: 2, minWeeklyGoalsClaimed: 0},
+  {id: 'jatayu', name: 'Jatayu', rarity: 'Rare', hp: 200, minLevel: 3, minChallengesCompleted: 1, minHighScoreQuizzes: 0, minWeeklyGoalsClaimed: 0},
+  {id: 'vibhishana', name: 'Vibhishana', rarity: 'Rare', hp: 200, minLevel: 6, minChallengesCompleted: 3, minHighScoreQuizzes: 0, minWeeklyGoalsClaimed: 0},
 ];
 
 function countCompletedChallenges(ledger: XpLedger): number {
@@ -1933,6 +1958,95 @@ const upload = multer({
   limits: {fileSize: MAX_UPLOAD_BYTES, files: 1},
 });
 
+const assetModelUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {fileSize: ASSET_LIMITS.maxModelBytes, files: ASSET_LIMITS.maxBundleFiles},
+});
+
+const assetImageUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {fileSize: ASSET_LIMITS.maxImageBytes, files: 1},
+});
+
+function streamFileWithRanges(
+  req: Request,
+  res: Response,
+  filePath: string,
+  mimeType: string,
+  cacheControl = 'public, max-age=3600',
+  downloadName?: string,
+) {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(filePath);
+    if (!stat.isFile() || stat.size <= 0) {
+      res.status(404).json({error: 'Asset file is empty or unavailable on server.'});
+      return;
+    }
+  } catch {
+    res.status(404).json({error: 'Asset file is not present on server.'});
+    return;
+  }
+
+  const totalSize = stat.size;
+  res.setHeader('Content-Type', mimeType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Cache-Control', cacheControl);
+  res.setHeader('ETag', `W/"${totalSize.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`);
+  if (downloadName) {
+    res.setHeader('Content-Disposition', `inline; filename="${downloadName.replace(/"/g, '')}"`);
+  }
+
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+    const parts = rangeHeader.replace(/^bytes=/, '').split('-');
+    const startRaw = parts[0] ? Number.parseInt(parts[0], 10) : 0;
+    const endRaw = parts[1] ? Number.parseInt(parts[1], 10) : totalSize - 1;
+    if (
+      !Number.isSafeInteger(startRaw) ||
+      !Number.isSafeInteger(endRaw) ||
+      startRaw < 0 ||
+      endRaw < startRaw ||
+      startRaw >= totalSize
+    ) {
+      res.status(416);
+      res.setHeader('Content-Range', `bytes */${totalSize}`);
+      res.end();
+      return;
+    }
+    const clampedEnd = Math.min(totalSize - 1, endRaw);
+    const chunkLen = clampedEnd - startRaw + 1;
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${startRaw}-${clampedEnd}/${totalSize}`);
+    res.setHeader('Content-Length', String(chunkLen));
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    const stream = fs.createReadStream(filePath, {start: startRaw, end: clampedEnd});
+    stream.on('error', () => {
+      if (!res.headersSent) res.status(500).json({error: 'Failed reading asset range.'});
+      else res.end();
+    });
+    stream.pipe(res);
+    return;
+  }
+
+  res.status(200);
+  res.setHeader('Content-Length', String(totalSize));
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(500).json({error: 'Failed streaming asset file.'});
+    else res.end();
+  });
+  stream.pipe(res);
+}
+
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
@@ -2042,52 +2156,51 @@ async function startServer() {
     res.status(204).end();
   });
 
-  // Strictly allowlisted chunked GLB endpoint so large models (>32 MiB, e.g. bhima.glb)
-  // stream safely as plain HTTP 200 OK slices without relying on proxy Range forwarding.
-  const ALLOWED_HERO_GLB_PATHS: Record<string, string> = {
-    bhima: 'assets/characters/bhima.glb',
-    'shri-ram': 'assets/models/heroes/shri-ram.glb',
-    'shri-krishna': 'assets/models/heroes/shri-krishna.glb',
-    hanuman: 'assets/models/heroes/hanuman.glb',
-    lakshmana: 'assets/models/heroes/lakshmana.glb',
-    arjuna: 'assets/models/heroes/arjuna.glb',
-    karna: 'assets/models/heroes/karna.glb',
-    bhishma: 'assets/models/heroes/bhishma.glb',
-    ghatotkacha: 'assets/models/heroes/ghatotkacha.glb',
-    ravana: 'assets/models/heroes/ravana.glb',
-  };
+  // Strictly allowlisted chunked GLB endpoint so large models (>32 MiB) stream safely
+  // as binary model/gltf-binary slices without relying on proxy Range forwarding.
   const MAX_GLB_CHUNK_BYTES = 8 * 1024 * 1024;
 
-  app.get('/api/assets/glb-chunk/:heroId', (req: Request, res: Response) => {
+  const handleGlbChunk = (req: Request, res: Response) => {
     const heroId = String(req.params.heroId || '').trim();
-    const relPath = Object.prototype.hasOwnProperty.call(ALLOWED_HERO_GLB_PATHS, heroId)
-      ? ALLOWED_HERO_GLB_PATHS[heroId]
+    const relPath = Object.prototype.hasOwnProperty.call(BUILTIN_HERO_MODEL_PATHS, heroId)
+      ? BUILTIN_HERO_MODEL_PATHS[heroId]
       : null;
     if (!relPath) {
-      res.status(404).json({error: 'Unknown hero GLB asset.'});
+      res.status(404).json({error: `Unknown hero GLB asset "${heroId}".`});
       return;
     }
 
-    const candidates = [
-      path.resolve(process.cwd(), 'public', relPath),
-      path.resolve(process.cwd(), 'dist', relPath),
-    ];
-    const resolvedPath = candidates.find((p) => fs.existsSync(p));
+    const resolvedPath = resolveStaticAssetFile(relPath);
     if (!resolvedPath) {
-      res.status(404).json({error: 'Hero GLB file is not present on server.'});
+      res.status(404).json({
+        error: `Hero GLB file is not present on server.`,
+        path: `/${relPath}`,
+      });
       return;
     }
 
     let totalSize = 0;
     try {
       const stat = fs.statSync(resolvedPath);
-      if (!stat.isFile() || stat.size <= 0) {
-        res.status(404).json({error: 'Hero GLB file is invalid.'});
+      if (!stat.isFile() || stat.size < 12) {
+        res.status(404).json({error: 'Hero GLB file is empty or invalid.', path: `/${relPath}`});
+        return;
+      }
+      // Verify GLB binary magic header before streaming slices
+      const fd = fs.openSync(resolvedPath, 'r');
+      const header = Buffer.alloc(12);
+      try {
+        fs.readSync(fd, header, 0, 12, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (header.readUInt32LE(0) !== 0x46546c67 || header.readUInt32LE(4) !== 2) {
+        res.status(500).json({error: 'Hero GLB file on disk failed binary header validation.', path: `/${relPath}`});
         return;
       }
       totalSize = stat.size;
     } catch {
-      res.status(500).json({error: 'Could not read hero GLB metadata.'});
+      res.status(500).json({error: 'Could not read hero GLB metadata.', path: `/${relPath}`});
       return;
     }
 
@@ -2113,12 +2226,19 @@ async function startServer() {
     }
 
     res.status(200);
-    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Type', 'model/gltf-binary');
     res.setHeader('Content-Length', String(chunkLen));
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Total-Size', String(totalSize));
     res.setHeader('X-Chunk-Start', String(startRaw));
     res.setHeader('X-Chunk-End', String(clampedEnd));
     res.setHeader('Cache-Control', 'public, max-age=86400');
+
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
 
     const stream = fs.createReadStream(resolvedPath, {start: startRaw, end: clampedEnd});
     stream.on('error', () => {
@@ -2129,6 +2249,196 @@ async function startServer() {
       }
     });
     stream.pipe(res);
+  };
+  app.get('/api/assets/glb-chunk/:heroId', handleGlbChunk);
+  app.head('/api/assets/glb-chunk/:heroId', handleGlbChunk);
+
+  // Unified asset manifest (built-in real disk status + authenticated user's custom uploaded assets)
+  app.get('/api/assets/manifest', async (req: Request, res: Response) => {
+    let ownerId: string | undefined;
+    const header = req.headers.authorization;
+    if (header && header.startsWith('Bearer ')) {
+      const token = header.slice('Bearer '.length).trim();
+      if (token && firebaseProjectId) {
+        const verified = await verifyFirebaseIdToken(token);
+        if (verified) {
+          ownerId = verified.uid;
+        }
+      }
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildAssetManifestResponse(ownerId));
+  });
+
+  // Upload a custom 3D model (.glb or .gltf + companion .bin / PNG / JPEG / WebP textures)
+  app.post('/api/assets/models/upload', requireAuth, (req: AuthedRequest, res: Response) => {
+    assetModelUpload.array('files', ASSET_LIMITS.maxBundleFiles)(req, res, (multerErr: unknown) => {
+      if (multerErr) {
+        const msg = multerErr instanceof Error ? multerErr.message : String(multerErr);
+        const isTooLarge = msg.toLowerCase().includes('large') || msg.toLowerCase().includes('file_size');
+        res.status(isTooLarge ? 413 : 400).json({
+          error: isTooLarge
+            ? `Model file exceeds the ${Math.round(ASSET_LIMITS.maxModelBytes / (1024 * 1024))} MB limit.`
+            : 'Model upload failed. Please check the selected files and try again.',
+        });
+        return;
+      }
+
+      const user = req.authedUser;
+      if (!user) {
+        res.status(401).json({error: 'Sign in required.'});
+        return;
+      }
+      if (!user.emailVerified) {
+        res.status(403).json({error: 'Please verify your email address before uploading 3D models.'});
+        return;
+      }
+
+      const characterId = typeof req.body?.characterId === 'string' ? req.body.characterId.trim() : '';
+      const uploadedFiles = Array.isArray(req.files) ? req.files : [];
+      let relativePaths: string[] = [];
+      if (typeof req.body?.relativePaths === 'string') {
+        try {
+          const parsed = JSON.parse(req.body.relativePaths);
+          if (Array.isArray(parsed)) {
+            relativePaths = parsed.map((v) => String(v || ''));
+          }
+        } catch {
+          relativePaths = [];
+        }
+      }
+
+      const result = storeUploadedModelBundle({
+        ownerId: user.uid,
+        characterId,
+        files: uploadedFiles.map((f) => ({
+          originalname: f.originalname,
+          mimetype: f.mimetype,
+          buffer: f.buffer,
+        })),
+        relativePaths,
+      });
+
+      if (!result.ok) {
+        res.status(result.status).json({
+          error: result.error,
+          validationReport: result.report,
+        });
+        return;
+      }
+
+      res.status(result.deduplicated ? 200 : 201).json({
+        entry: result.entry,
+        deduplicated: result.deduplicated,
+      });
+    });
+  });
+
+  // Upload a custom PNG / JPEG / WebP character portrait or texture image
+  app.post('/api/assets/images/upload', requireAuth, (req: AuthedRequest, res: Response) => {
+    assetImageUpload.single('file')(req, res, (multerErr: unknown) => {
+      if (multerErr) {
+        const msg = multerErr instanceof Error ? multerErr.message : String(multerErr);
+        const isTooLarge = msg.toLowerCase().includes('large') || msg.toLowerCase().includes('file_size');
+        res.status(isTooLarge ? 413 : 400).json({
+          error: isTooLarge
+            ? `Image file exceeds the ${Math.round(ASSET_LIMITS.maxImageBytes / (1024 * 1024))} MB limit.`
+            : 'Image upload failed. Please check the file and try again.',
+        });
+        return;
+      }
+
+      const user = req.authedUser;
+      if (!user) {
+        res.status(401).json({error: 'Sign in required.'});
+        return;
+      }
+      if (!user.emailVerified) {
+        res.status(403).json({error: 'Please verify your email address before uploading images.'});
+        return;
+      }
+
+      const characterId = typeof req.body?.characterId === 'string' ? req.body.characterId.trim() : '';
+      const file = req.file;
+      if (!file) {
+        res.status(400).json({error: 'No image file received. Choose a PNG, JPEG, or WebP file.'});
+        return;
+      }
+
+      const result = storeUploadedImage({
+        ownerId: user.uid,
+        characterId,
+        file: {
+          originalname: file.originalname,
+          mimetype: file.mimetype,
+          buffer: file.buffer,
+        },
+      });
+
+      if (!result.ok) {
+        res.status(result.status).json({error: result.error});
+        return;
+      }
+
+      res.status(result.deduplicated ? 200 : 201).json({
+        entry: result.entry,
+        deduplicated: result.deduplicated,
+      });
+    });
+  });
+
+  // Serve persisted custom uploaded model/companion/image files with proper MIME types & Range 206 support
+  const handleCustomAssetFile = (req: Request, res: Response) => {
+    const kindParam = String(req.params.kind || '').trim();
+    const assetId = String(req.params.assetId || '').trim();
+    const rawFilename = String((req.params as Record<string, string>)[0] || '').trim();
+
+    if ((kindParam !== 'model' && kindParam !== 'image') || !isSafeAssetId(assetId)) {
+      res.status(400).json({error: 'Invalid asset identifier.'});
+      return;
+    }
+
+    const safeName = sanitizeRelativeSubpath(rawFilename);
+    if (!safeName) {
+      res.status(400).json({error: 'Invalid asset file path.'});
+      return;
+    }
+
+    const found = getCustomAssetFilePath(kindParam, assetId, safeName);
+    if (!found) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).json({
+        error: 'Uploaded asset file is not present on server.',
+        path: `/api/assets/files/${kindParam}/${assetId}/${safeName}`,
+      });
+      return;
+    }
+
+    const mimeType = getMimeTypeForFilename(safeName);
+    streamFileWithRanges(req, res, found.filePath, mimeType, 'public, max-age=86400');
+  };
+  app.get('/api/assets/files/:kind/:assetId/*', handleCustomAssetFile);
+  app.head('/api/assets/files/:kind/:assetId/*', handleCustomAssetFile);
+
+  // Delete a custom uploaded asset owned by the authenticated user (never deletes built-in assets)
+  app.delete('/api/assets/custom/:assetId', requireAuth, (req: AuthedRequest, res: Response) => {
+    const user = req.authedUser;
+    const assetId = String(req.params.assetId || '').trim();
+    if (!user) {
+      res.status(401).json({error: 'Sign in required.'});
+      return;
+    }
+    const existing = findCustomAssetById(assetId);
+    if (!existing) {
+      res.status(404).json({error: 'Custom asset not found.'});
+      return;
+    }
+    const result = deleteCustomAsset(user.uid, assetId);
+    if (!result.ok) {
+      res.status(result.status).json({error: result.error});
+      return;
+    }
+    res.json({deleted: true, assetId});
   });
 
   // Upload a private study document for the authenticated student
@@ -2177,18 +2487,17 @@ async function startServer() {
         const {userDir, metaPath, dataPath} = getMaterialPaths(user.uid, materialId, detected.ext);
         fs.mkdirSync(userDir, {recursive: true});
 
+        const writtenBytes = atomicWriteFile(dataPath, file.buffer);
         const meta: StoredMeta = {
           ownerId: user.uid,
           materialId,
           fileName: safeName,
           mimeType: detected.mimeType,
-          sizeBytes: file.buffer.length,
+          sizeBytes: writtenBytes,
           storageExt: detected.ext,
           subject,
         };
-
-        fs.writeFileSync(dataPath, file.buffer);
-        fs.writeFileSync(metaPath, JSON.stringify(meta, null, 2), 'utf8');
+        atomicWriteFile(metaPath, JSON.stringify(meta, null, 2));
 
         let previewText = '';
         if (detected.mimeType === 'text/plain' || detected.mimeType === 'text/markdown') {
@@ -2199,7 +2508,7 @@ async function startServer() {
           materialId,
           fileName: safeName,
           mimeType: detected.mimeType,
-          sizeBytes: file.buffer.length,
+          sizeBytes: writtenBytes,
           storageExt: detected.ext,
           subject,
           previewText,
@@ -2239,11 +2548,7 @@ async function startServer() {
         });
         return;
       }
-      res.setHeader('Content-Type', meta.mimeType);
-      res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.setHeader('Cache-Control', 'private, no-store');
-      res.setHeader('Content-Disposition', `inline; filename="${meta.fileName.replace(/"/g, '')}"`);
-      res.sendFile(dataPath);
+      streamFileWithRanges(req, res, dataPath, meta.mimeType, 'private, no-store', meta.fileName);
     } catch {
       res.status(500).json({error: 'Could not open this study material.'});
     }
@@ -5649,7 +5954,8 @@ async function startServer() {
     }
   });
 
-  // Never let missing GLB assets fall through to Vite/Express SPA index.html fallback (200 text/html).
+  // Never let missing static assets (.glb, .gltf, .bin, images, textures, json) fall through
+  // to Vite/Express SPA index.html fallback (200 text/html).
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       next();
@@ -5662,29 +5968,53 @@ async function startServer() {
       res.status(400).json({error: 'Invalid asset path.'});
       return;
     }
-    if (!/^\/assets\/.+\.glb$/i.test(decodedPath) || decodedPath.includes('\0')) {
+    if (decodedPath.includes('\0')) {
+      res.status(400).json({error: 'Invalid asset path.'});
+      return;
+    }
+    if (decodedPath.startsWith('/api/assets/')) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(404).json({error: 'Asset API resource not found.', path: decodedPath});
+      return;
+    }
+    if (!/^\/assets\/.+\.(glb|gltf|bin|png|jpe?g|webp|svg|hdr|exr|json|ico)$/i.test(decodedPath)) {
       next();
       return;
     }
+    // Never mask Vite hashed bundle assets under dist/assets/ in production
     const relPath = decodedPath.slice(1); // strip leading "/"
     const baseDirs =
       process.env.NODE_ENV !== 'production'
         ? [path.resolve(process.cwd(), 'public'), path.resolve(process.cwd(), 'dist')]
         : [path.resolve(process.cwd(), 'dist'), path.resolve(process.cwd(), 'public')];
-    const found = baseDirs.some((baseDir) => {
-      const candidate = path.resolve(baseDir, relPath);
-      if (!candidate.startsWith(baseDir + path.sep)) return false;
-      try {
-        return fs.statSync(candidate).isFile();
-      } catch {
-        return false;
-      }
-    });
-    if (!found) {
+    const matchedPath = baseDirs
+      .map((baseDir) => {
+        const candidate = path.resolve(baseDir, relPath);
+        if (!candidate.startsWith(baseDir + path.sep)) return null;
+        try {
+          return fs.statSync(candidate).isFile() ? candidate : null;
+        } catch {
+          return null;
+        }
+      })
+      .find(Boolean);
+
+    if (!matchedPath) {
       res.setHeader('Cache-Control', 'no-store');
-      res.status(404).json({error: 'GLB asset is not present on server.'});
+      res.status(404).json({
+        error: `Asset file is not present on server: ${decodedPath}`,
+        path: decodedPath,
+      });
       return;
     }
+
+    // Serve 3D binary/JSON assets directly with explicit MIME types and HTTP 206 byte-range support
+    if (/\.(glb|gltf|bin)$/i.test(decodedPath)) {
+      const mimeType = getMimeTypeForFilename(decodedPath);
+      streamFileWithRanges(req, res, matchedPath, mimeType, 'public, max-age=86400');
+      return;
+    }
+
     next();
   });
 
@@ -5696,25 +6026,53 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
+    const publicDir = path.resolve(process.cwd(), 'public');
+    const setAssetStaticHeaders = (res: Response, filePath: string) => {
+      const normalized = filePath.replace(/\\/g, '/');
+      if (normalized.endsWith('.html')) {
+        res.setHeader('Cache-Control', 'no-cache');
+      } else if (normalized.includes('/assets/') && /\.(js|css|woff2?)$/i.test(normalized)) {
+        res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      } else if (/\.glb$/i.test(normalized)) {
+        res.setHeader('Content-Type', 'model/gltf-binary');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('Accept-Ranges', 'bytes');
+      } else if (/\.gltf$/i.test(normalized)) {
+        res.setHeader('Content-Type', 'model/gltf+json');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('Accept-Ranges', 'bytes');
+      } else if (/\.bin$/i.test(normalized)) {
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+        res.setHeader('Accept-Ranges', 'bytes');
+      } else if (/\.webp$/i.test(normalized)) {
+        res.setHeader('Content-Type', 'image/webp');
+        res.setHeader('Cache-Control', 'public, max-age=604800');
+      } else if (/\.(png|jpg|jpeg|svg|ico)$/i.test(normalized)) {
+        res.setHeader('Cache-Control', 'public, max-age=604800');
+      }
+    };
     app.use(
       express.static(distDir, {
         etag: true,
         acceptRanges: true,
-        setHeaders: (res, filePath) => {
-          const normalized = filePath.replace(/\\/g, '/');
-          if (normalized.endsWith('.html')) {
-            res.setHeader('Cache-Control', 'no-cache');
-          } else if (normalized.includes('/assets/') && /\.(js|css|woff2?)$/i.test(normalized)) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-          } else if (/\.glb$/i.test(normalized)) {
-            res.setHeader('Cache-Control', 'public, max-age=86400');
-            res.setHeader('Accept-Ranges', 'bytes');
-          } else if (/\.(png|jpg|jpeg|webp|svg|ico)$/i.test(normalized)) {
-            res.setHeader('Cache-Control', 'public, max-age=604800');
-          }
-        },
+        dotfiles: 'ignore',
+        setHeaders: setAssetStaticHeaders,
       }),
     );
+    // Safe fallback to public/assets (e.g., if a large binary like bhima.glb was not copied to dist/)
+    if (fs.existsSync(path.join(publicDir, 'assets'))) {
+      app.use(
+        '/assets',
+        express.static(path.join(publicDir, 'assets'), {
+          etag: true,
+          acceptRanges: true,
+          dotfiles: 'ignore',
+          index: false,
+          setHeaders: setAssetStaticHeaders,
+        }),
+      );
+    }
     app.get('*', (_req: Request, res: Response) => {
       res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));

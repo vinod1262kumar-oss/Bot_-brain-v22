@@ -25,6 +25,9 @@ export interface CharacterGlbConfig {
   positionOffset?: [number, number, number];
   localCenterOffset?: [number, number, number]; // Applied before rotation & scale to center hips at X=0, Z=0
   autoGround?: boolean; // Shifts model inside pivot so rest min.y sits flush at y = 0
+  autoNormalizeBounds?: boolean; // Non-destructively scales arbitrary uploaded models to ~2.0m height and centers X/Z
+  format?: 'glb' | 'gltf';
+  isCustomUpload?: boolean;
   requiredGlb?: boolean; // True when hero must never degrade into a primitive sphere/capsule silhouette
   suppressFallbackWeapon?: boolean; // Never attach primitive fallback weapon when weapon is baked into mesh
   gadaRigidRepair?: boolean; // Non-destructive runtime re-weight of verified Bhima Gada vertices to mixamorig:RightHand
@@ -254,7 +257,7 @@ export const CHARACTER_GLB_MANIFEST: Record<string, CharacterGlbConfig> = {
     rotationY: (55 * Math.PI) / 180, // Corrects raw -54.4° rest / -52.9° run / -59.8° walk yaw toward +Z
     localCenterOffset: [-0.185, 0, 0.02], // Centers mixamorig:Hips (0.178..0.21, y, -0.02) over target ring
     autoGround: true,
-    requiredGlb: true,
+    requiredGlb: false, // Uses our custom-designed sculpted 3D Bhim G unless a custom GLB is uploaded
     suppressFallbackWeapon: true, // Gada is baked inside output_unwrapped; never add duplicate primitive mace
     gadaRigidRepair: true, // Non-destructive runtime rigid re-weight to mixamorig:RightHand
     chunkedRangeFetch: true, // Original bhima.glb is 32.82 MiB (> 32 MiB HTTP/1.1 proxy cap)
@@ -377,6 +380,7 @@ export interface CachedGlbEntry {
 export interface GlbLoadFailure {
   stage: string;
   detail: string;
+  path?: string;
   missing: boolean;
   failedAtMs: number;
 }
@@ -384,9 +388,49 @@ export interface GlbLoadFailure {
 const glbCache = new Map<string, CachedGlbEntry>();
 const glbLoadPromises = new Map<string, Promise<CachedGlbEntry | null>>();
 const glbFailureCache = new Map<string, GlbLoadFailure>();
+const customGlbOverrides = new Map<string, CharacterGlbConfig>();
+
+export function getEffectiveHeroGlbConfig(heroId: string): CharacterGlbConfig | undefined {
+  return customGlbOverrides.get(heroId) ?? CHARACTER_GLB_MANIFEST[heroId];
+}
+
+export function setCustomHeroAssetOverride(
+  heroId: string,
+  opts: {modelUrl: string; format: 'glb' | 'gltf'; originalFileName?: string},
+): void {
+  const base = CHARACTER_GLB_MANIFEST[heroId];
+  const cfg: CharacterGlbConfig = {
+    heroId,
+    glbPath: opts.modelUrl,
+    scaleFactor: 1.0,
+    rotationY: 0,
+    autoGround: true,
+    autoNormalizeBounds: true,
+    format: opts.format,
+    isCustomUpload: true,
+    requiredGlb: true,
+    suppressFallbackWeapon: true,
+    chunkedRangeFetch: false,
+    secondaryBones: base?.secondaryBones,
+    weaponSockets: base?.weaponSockets,
+    clipMapping: {...DEFAULT_CLIP_MAPPING},
+  };
+  customGlbOverrides.set(heroId, cfg);
+  glbCache.delete(heroId);
+  glbLoadPromises.delete(heroId);
+  glbFailureCache.delete(heroId);
+}
+
+export function clearCustomHeroAssetOverride(heroId: string): void {
+  if (!customGlbOverrides.has(heroId)) return;
+  customGlbOverrides.delete(heroId);
+  glbCache.delete(heroId);
+  glbLoadPromises.delete(heroId);
+  glbFailureCache.delete(heroId);
+}
 
 export function isRequiredGlbHero(heroId: string): boolean {
-  return Boolean(CHARACTER_GLB_MANIFEST[heroId]?.requiredGlb);
+  return Boolean(getEffectiveHeroGlbConfig(heroId)?.requiredGlb);
 }
 
 export function isGlbCached(heroId: string): boolean {
@@ -409,12 +453,25 @@ let sharedGlbfLoader: GLTFLoader | null = null;
 let sharedDracoLoader: DRACOLoader | null = null;
 let cachedMaxGlbTexSize: number | null = null;
 
-function getGlbLoader(): GLTFLoader {
-  if (!sharedGlbfLoader) {
-    sharedGlbfLoader = new GLTFLoader();
+function createManagedGlbLoader(onResourceError?: (failedUrl: string) => void): GLTFLoader {
+  const manager = new THREE.LoadingManager();
+  if (onResourceError) {
+    manager.onError = (url) => {
+      onResourceError(url);
+    };
+  }
+  const loader = new GLTFLoader(manager);
+  if (!sharedDracoLoader) {
     sharedDracoLoader = new DRACOLoader();
     sharedDracoLoader.setDecoderPath('https://www.gstatic.com/draco/versioned/decoders/1.5.7/');
-    sharedGlbfLoader.setDRACOLoader(sharedDracoLoader);
+  }
+  loader.setDRACOLoader(sharedDracoLoader);
+  return loader;
+}
+
+function getGlbLoader(): GLTFLoader {
+  if (!sharedGlbfLoader) {
+    sharedGlbfLoader = createManagedGlbLoader();
   }
   return sharedGlbfLoader;
 }
@@ -1023,15 +1080,16 @@ export async function preloadCharacterGlb(
   heroId: string,
   options: {forceRetry?: boolean} = {},
 ): Promise<CachedGlbEntry | null> {
-  const cfg = CHARACTER_GLB_MANIFEST[heroId];
+  const cfg = getEffectiveHeroGlbConfig(heroId);
   if (!cfg) return null;
 
-  if (glbCache.has(heroId)) {
+  if (glbCache.has(heroId) && !options.forceRetry) {
     glbFailureCache.delete(heroId);
     return glbCache.get(heroId)!;
   }
 
   if (options.forceRetry) {
+    glbCache.delete(heroId);
     glbFailureCache.delete(heroId);
     glbLoadPromises.delete(heroId);
   } else {
@@ -1049,17 +1107,24 @@ export async function preloadCharacterGlb(
 
   const bypassCache = Boolean(options.forceRetry);
   const promise = new Promise<CachedGlbEntry | null>((resolve) => {
+    const failedResourceUrls: string[] = [];
     const recordFailure = (stage: string, detail: unknown, missing = false) => {
-      const msg = detail instanceof Error ? detail.message : String(detail);
+      const baseMsg = detail instanceof Error ? detail.message : String(detail);
+      const resourceNote =
+        failedResourceUrls.length > 0
+          ? ` Failed dependencies: ${failedResourceUrls.slice(0, 4).join(', ')}.`
+          : '';
+      const msg = `[${cfg.glbPath}] ${baseMsg}${resourceNote}`;
       glbFailureCache.set(heroId, {
         stage,
         detail: msg,
+        path: cfg.glbPath,
         missing,
         failedAtMs: Date.now(),
       });
-      const prefix = `[GlbLoader] Failed to ${stage} GLB for hero "${heroId}" (${cfg.glbPath})`;
+      const prefix = `[GlbLoader] Failed to ${stage} model for hero "${heroId}" (${cfg.glbPath})`;
       if (!missing) {
-        console.error(`${prefix}:`, detail);
+        console.error(`${prefix}:`, detail, failedResourceUrls);
       } else if (cfg.requiredGlb) {
         console.warn(`${prefix}: asset file is missing on server (restore ${cfg.glbPath} and retry).`, detail);
       } else {
@@ -1072,12 +1137,27 @@ export async function preloadCharacterGlb(
     const handleParsedGltf = (gltf: {scene: THREE.Group; animations?: THREE.AnimationClip[]}) => {
       try {
         let meshCount = 0;
+        let invisibleMaterials = 0;
         gltf.scene.traverse((obj) => {
-          if ((obj as THREE.Mesh).isMesh) meshCount += 1;
+          const mesh = obj as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          meshCount += 1;
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const mat of mats) {
+            const std = mat as THREE.MeshStandardMaterial | undefined;
+            if (std && std.transparent && std.opacity <= 0.01) {
+              invisibleMaterials += 1;
+            }
+          }
         });
         if (meshCount === 0) {
-          recordFailure('validate meshes', 'Parsed GLB scene contains zero renderable meshes.');
+          recordFailure('validate meshes', 'Parsed 3D model contains zero renderable meshes.');
           return;
+        }
+        if (invisibleMaterials > 0) {
+          console.warn(
+            `[GlbLoader] Hero "${heroId}" (${cfg.glbPath}) has ${invisibleMaterials} fully transparent material(s) (opacity <= 0.01).`,
+          );
         }
 
         const {maxDim, anisotropy} = getMobileTextureBudget();
@@ -1112,16 +1192,64 @@ export async function preloadCharacterGlb(
       }
     };
 
+    const isGltfJson = cfg.format === 'gltf' || /\.gltf(\?|$)/i.test(cfg.glbPath);
+
     (async () => {
       try {
         if (typeof fetch !== 'function') {
-          const loader = getGlbLoader();
+          const loader = createManagedGlbLoader((url) => failedResourceUrls.push(url));
           loader.load(
             cfg.glbPath,
             handleParsedGltf,
             undefined,
             (err) => recordFailure('load/parse', err),
           );
+          return;
+        }
+
+        const lastSlash = cfg.glbPath.lastIndexOf('/');
+        const basePath = lastSlash >= 0 ? cfg.glbPath.slice(0, lastSlash + 1) : '';
+        const managedLoader = createManagedGlbLoader((url) => failedResourceUrls.push(url));
+        managedLoader.setResourcePath(basePath);
+
+        if (isGltfJson) {
+          const reqUrl = bypassCache
+            ? `${cfg.glbPath}${cfg.glbPath.includes('?') ? '&' : '?'}retry=${Date.now()}`
+            : cfg.glbPath;
+          const response = await fetchWithRetry(reqUrl, bypassCache ? {cache: 'no-store'} : {});
+          if (response.status === 404) {
+            recordFailure('fetch', `HTTP 404 Not Found`, true);
+            return;
+          }
+          if (!response.ok) {
+            recordFailure('fetch', `HTTP ${response.status} ${response.statusText}`.trim());
+            return;
+          }
+          const contentType = response.headers.get('content-type') || '';
+          if (isHtmlContentType(contentType)) {
+            recordFailure(
+              'validate content-type',
+              `Received "${contentType}" instead of GLTF JSON (asset missing or intercepted by SPA fallback).`,
+              true,
+            );
+            return;
+          }
+          const jsonText = await response.text();
+          let parsedJson: {asset?: {version?: string}};
+          try {
+            parsedJson = JSON.parse(jsonText) as {asset?: {version?: string}};
+          } catch (err) {
+            recordFailure('validate json', `Invalid GLTF JSON syntax: ${err instanceof Error ? err.message : String(err)}`);
+            return;
+          }
+          if (!parsedJson?.asset || parsedJson.asset.version !== '2.0') {
+            recordFailure(
+              'validate version',
+              `Unsupported GLTF asset.version "${parsedJson?.asset?.version ?? 'missing'}" (expected "2.0").`,
+            );
+            return;
+          }
+          managedLoader.parse(jsonText, basePath, handleParsedGltf, (err) => recordFailure('parse', err));
           return;
         }
 
@@ -1212,10 +1340,7 @@ export async function preloadCharacterGlb(
           return;
         }
 
-        const lastSlash = cfg.glbPath.lastIndexOf('/');
-        const basePath = lastSlash >= 0 ? cfg.glbPath.slice(0, lastSlash + 1) : '';
-        const loader = getGlbLoader();
-        loader.parse(buffer, basePath, handleParsedGltf, (err) => recordFailure('parse', err));
+        managedLoader.parse(buffer, basePath, handleParsedGltf, (err) => recordFailure('parse', err));
       } catch (err) {
         recordFailure('load', err);
       }
@@ -1305,9 +1430,96 @@ export function instantiateClonedGlbCharacter(
   });
   enhanceGlbCharacterMaterials(clonedScene, cfg.heroId);
 
-  // Measure unscaled local bounds so feet sit flush at y=0 before rotating/scaling
+  // Measure unscaled local bounds so feet sit flush at y=0 and arbitrary uploaded models normalize cleanly
   clonedScene.updateMatrixWorld(true);
   const localBounds = new THREE.Box3().setFromObject(clonedScene);
+  const sizeVec = new THREE.Vector3();
+  const centerVec = new THREE.Vector3();
+  localBounds.getSize(sizeVec);
+  localBounds.getCenter(centerVec);
+
+  if (cfg.autoNormalizeBounds && Number.isFinite(sizeVec.y)) {
+    const maxDim = Math.max(sizeVec.x, sizeVec.y, sizeVec.z, 0.001);
+    const targetHeight = 2.0;
+    const normScale = targetHeight / (sizeVec.y > 0.001 ? sizeVec.y : maxDim);
+    // Center X/Z horizontally and seat min.y flush at y=0 in pivot space without mutating geometries
+    clonedScene.position.x -= centerVec.x;
+    clonedScene.position.z -= centerVec.z;
+    if (Number.isFinite(localBounds.min.y)) {
+      clonedScene.position.y -= localBounds.min.y;
+    }
+    const normWrapper = new THREE.Group();
+    normWrapper.name = `botbrain_norm_${cfg.heroId}`;
+    normWrapper.scale.setScalar(normScale);
+    normWrapper.add(clonedScene);
+
+    const pivot = new THREE.Group();
+    pivot.name = `botbrain_glb_pivot_${cfg.heroId}`;
+    pivot.scale.setScalar(cfg.scaleFactor);
+    pivot.rotation.y = cfg.rotationY;
+    if (cfg.positionOffset) {
+      pivot.position.set(...cfg.positionOffset);
+    }
+    pivot.add(normWrapper);
+
+    const headAnchor = new THREE.Group();
+    headAnchor.position.set(0, targetHeight + 0.14, 0);
+    pivot.add(headAnchor);
+
+    const attachNormSocket = (spec?: WeaponSocketConfig): THREE.Group | null => {
+      if (!spec) return null;
+      const targetBone = findBoneOrNode(clonedScene, spec.boneNames);
+      if (!targetBone) return null;
+      const anchor = new THREE.Group();
+      anchor.name = `botbrain_socket_${spec.kind}`;
+      anchor.position.set(...spec.localPos);
+      anchor.rotation.set(...spec.localRot);
+      anchor.scale.setScalar(spec.scale);
+      targetBone.add(anchor);
+      return anchor;
+    };
+
+    const sockets = {
+      rightHand: attachNormSocket(cfg.weaponSockets?.rightHand),
+      leftHand: attachNormSocket(cfg.weaponSockets?.leftHand),
+      back: attachNormSocket(cfg.weaponSockets?.back),
+    };
+
+    const mixer = new THREE.AnimationMixer(clonedScene);
+    const actions: Record<string, THREE.AnimationAction> = {};
+    const animSources: Record<string, AnimSourceKind> = {};
+    if (cached.animations.length > 0) {
+      cached.animations.forEach((clip, idx) => {
+        const key = clip.name?.toLowerCase().trim() || `anim_${idx}`;
+        const action = mixer.clipAction(clip);
+        if (ONE_SHOT_ANIM_STATES.has(key)) {
+          action.setLoop(THREE.LoopOnce, 1);
+          action.clampWhenFinished = true;
+        } else {
+          action.setLoop(THREE.LoopRepeat, Infinity);
+          action.clampWhenFinished = false;
+        }
+        actions[key] = action;
+        animSources[key] = 'imported_glb';
+        if (idx === 0 && !actions.idle) {
+          actions.idle = action;
+          animSources.idle = 'imported_glb';
+        }
+      });
+    }
+
+    return {
+      root: pivot,
+      modelRoot: clonedScene,
+      headAnchor,
+      mixer,
+      actions,
+      animSources,
+      sockets,
+      gadaRepair: cached.gadaRepair,
+    };
+  }
+
   if (cfg.autoGround && Number.isFinite(localBounds.min.y)) {
     clonedScene.position.y -= localBounds.min.y;
   }

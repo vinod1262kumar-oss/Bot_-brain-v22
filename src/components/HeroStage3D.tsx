@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import {OrbitControls} from 'three/examples/jsm/controls/OrbitControls.js';
 import {ChevronDown, ChevronUp, RotateCcw, SlidersHorizontal} from 'lucide-react';
 import {buildOutdoorColiseumEnvMap} from '@/src/lib/arena3d/pbrMaterials';
+import {createHeroErosionPbrMaterial} from '@/src/lib/arena3d/proceduralErosionPbr';
 import {
   buildArticulatedCharacter,
   type ArticulatedCharacterRig,
@@ -16,11 +17,19 @@ interface HeroStage3DProps {
   hero: CharacterDefinition;
   stage: EvolutionStageNumber;
   heightClass?: string;
+  reloadVersion?: number;
+  previewImageOverride?: string | null;
 }
 
 type ViewPreset = 'showcase' | 'front' | 'side' | 'back';
 
-export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'}: HeroStage3DProps) {
+export function HeroStage3D({
+  hero,
+  stage,
+  heightClass = 'h-[360px] sm:h-[420px]',
+  reloadVersion = 0,
+  previewImageOverride = null,
+}: HeroStage3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [viewPreset, setViewPreset] = useState<ViewPreset>('showcase');
@@ -28,6 +37,7 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
   const [autoOrbit, setAutoOrbit] = useState(false);
   const [isSwGl, setIsSwGl] = useState(false);
   const [webglError, setWebglError] = useState<string | null>(null);
+  const [fallbackImgFailed, setFallbackImgFailed] = useState(false);
   const [modelState, setModelState] = useState<CharacterModelLoadState>({status: 'ready'});
   const [contextVersion, setContextVersion] = useState(0);
 
@@ -41,9 +51,10 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
   useEffect(() => {
     stageRef.current = stage;
     heroRef.current = hero;
+    setFallbackImgFailed(false);
     setPreviewAnim('idle');
     rebuildHeroVisualsRef.current?.();
-  }, [hero, stage]);
+  }, [hero, stage, reloadVersion]);
 
   useEffect(() => {
     autoOrbitRef.current = autoOrbit;
@@ -141,16 +152,11 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
 
     // Carved golden temple pedestal dais (Hero stands directly atop y=0.19)
     const daisGroup = new THREE.Group();
-    const stoneMat = new THREE.MeshStandardMaterial({
-      color: '#112242',
-      roughness: 0.48,
-      metalness: 0.35,
+    const stoneMat = createHeroErosionPbrMaterial('stone', '#16284C', {
+      roughness: 0.72,
+      metalness: 0.22,
     });
-    const goldMat = new THREE.MeshStandardMaterial({
-      color: '#E5B23E',
-      roughness: 0.28,
-      metalness: 0.88,
-    });
+    const goldMat = createHeroErosionPbrMaterial('gold', '#EBB844');
     const glowTrimMat = new THREE.MeshStandardMaterial({
       color: heroRef.current.accentHex,
       emissive: heroRef.current.accentHex,
@@ -525,11 +531,18 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
 
       {webglError ? (
         <div className="flex h-[320px] flex-col items-center justify-center p-6 text-center text-amber-100">
-          <img
-            src={hero.frontImage}
-            alt={`${hero.name} character portrait`}
-            className="max-h-56 rounded-xl border border-[#F5C451]/50 object-contain"
-          />
+          {!fallbackImgFailed ? (
+            <img
+              src={previewImageOverride || hero.frontImage}
+              alt={`${hero.name} character portrait`}
+              onError={() => setFallbackImgFailed(true)}
+              className="max-h-56 rounded-xl border border-[#F5C451]/50 object-contain"
+            />
+          ) : (
+            <div className="rounded-xl border border-rose-400/50 bg-[#1B0B14] px-4 py-3 text-xs text-rose-100">
+              Portrait image missing on server: <code>{previewImageOverride || hero.frontImage}</code>
+            </div>
+          )}
           <p className="mt-3 text-xs text-slate-300">{webglError}</p>
         </div>
       ) : null}
@@ -658,8 +671,9 @@ export function HeroStage3D({hero, stage, heightClass = 'h-[360px] sm:h-[420px]'
                   : hero.id === 'bhima'
                     ? ([
                         ['idle', 'Idle'],
-                        ['walk', 'Walk (GLB)'],
-                        ['run', 'Run (GLB)'],
+                        ['walk', 'Walk'],
+                        ['run', 'Run'],
+                        ['intro', 'Intro'],
                         ['jump', 'Jump'],
                         ['landing', 'Landing'],
                         ['attack_basic', 'Gada Attack'],

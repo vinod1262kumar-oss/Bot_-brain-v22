@@ -33,8 +33,9 @@ const CINEMATIC_GRADE_SHADER = {
   uniforms: {
     tDiffuse: {value: null},
     uMotionBlur: {value: 0.0},
-    uVignette: {value: 0.14},
-    uSaturation: {value: 1.07},
+    uVignette: {value: 0.18},
+    uSaturation: {value: 1.12},
+    uContrast: {value: 1.07},
   },
   vertexShader: `
     varying vec2 vUv;
@@ -48,6 +49,7 @@ const CINEMATIC_GRADE_SHADER = {
     uniform float uMotionBlur;
     uniform float uVignette;
     uniform float uSaturation;
+    uniform float uContrast;
     varying vec2 vUv;
 
     void main() {
@@ -57,27 +59,32 @@ const CINEMATIC_GRADE_SHADER = {
 
       if (uMotionBlur > 0.002) {
         // Restrained edge-weighted radial smear (preserves crisp center & fighters)
-        float edgeMask = smoothstep(0.22, 0.72, dist);
-        vec2 dir = centered * (uMotionBlur * edgeMask * 0.018);
-        col = texture2D(tDiffuse, vUv).rgb * 0.40;
-        col += texture2D(tDiffuse, vUv - dir * 0.65).rgb * 0.24;
-        col += texture2D(tDiffuse, vUv - dir * 1.3).rgb * 0.18;
-        col += texture2D(tDiffuse, vUv + dir * 0.55).rgb * 0.18;
+        float edgeMask = smoothstep(0.20, 0.72, dist);
+        vec2 dir = centered * (uMotionBlur * edgeMask * 0.022);
+        col = texture2D(tDiffuse, vUv).rgb * 0.36;
+        col += texture2D(tDiffuse, vUv - dir * 0.6).rgb * 0.22;
+        col += texture2D(tDiffuse, vUv - dir * 1.25).rgb * 0.17;
+        col += texture2D(tDiffuse, vUv - dir * 1.9).rgb * 0.11;
+        col += texture2D(tDiffuse, vUv + dir * 0.55).rgb * 0.14;
       } else {
         col = texture2D(tDiffuse, vUv).rgb;
       }
 
-      // Subtle warm sunlit highlights / cool shadow split tone in linear space
+      // Warm golden-hour sunlit highlights / cool blue-slate canyon shadow split tone
       float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-      vec3 warmHigh = vec3(1.03, 1.01, 0.96);
-      vec3 coolShadow = vec3(0.96, 0.98, 1.03);
-      col *= mix(coolShadow, warmHigh, smoothstep(0.08, 0.68, luma));
+      vec3 warmHigh = vec3(1.05, 1.01, 0.94);
+      vec3 coolShadow = vec3(0.93, 0.97, 1.05);
+      col *= mix(coolShadow, warmHigh, smoothstep(0.06, 0.65, luma));
 
-      // Gentle saturation lift without neon clipping
-      col = mix(vec3(luma), col, uSaturation);
+      // Gentle filmic contrast shaping around mid-grey pivot in linear space
+      col = max((col - vec3(0.18)) * uContrast + vec3(0.18), vec3(0.0));
+
+      // Balanced saturation lift without neon clipping
+      float gradedLuma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+      col = mix(vec3(gradedLuma), col, uSaturation);
 
       // Soft cinematic corner vignette
-      float vig = 1.0 - smoothstep(0.46, 0.96, dist) * uVignette;
+      float vig = 1.0 - smoothstep(0.44, 0.96, dist) * uVignette;
       col *= vig;
 
       gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
@@ -978,7 +985,7 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
 
       const scene = new THREE.Scene();
       sceneRef.current = scene;
-      const camera = new THREE.PerspectiveCamera(48, width / height, 0.2, 160);
+      const camera = new THREE.PerspectiveCamera(48, width / height, 0.2, 260);
       cameraRef.current = camera;
 
       const controls = new OrbitControls(camera, renderer.domElement);
@@ -1527,7 +1534,8 @@ export const Arena3DViewport = forwardRef<Arena3DViewportHandle, Arena3DViewport
 
           if (composer && gradePass) {
             motionBlurKickRef.current = THREE.MathUtils.damp(motionBlurKickRef.current, 0.0, 9.5, dt);
-            gradePass.uniforms.uMotionBlur.value = motionBlurKickRef.current;
+            const speedBlur = THREE.MathUtils.clamp((heroSpeedRatio - 0.55) * 0.42, 0.0, 0.24);
+            gradePass.uniforms.uMotionBlur.value = Math.max(motionBlurKickRef.current, speedBlur);
             composer.render();
           } else {
             motionBlurKickRef.current = 0;

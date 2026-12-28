@@ -5,6 +5,7 @@ import {
   createArenaPbrMaps,
   type ArenaPbrMapSet,
 } from '@/src/lib/arena3d/pbrMaterials';
+import {createCanyonVisualShowcase} from '@/src/lib/arena3d/canyonVisualShowcase';
 import {getArenaPerfProfile, type ArenaPerfProfile} from '@/src/lib/arena3d/perfConfig';
 import type {ArenaCameraPreset} from '@/src/lib/types';
 
@@ -166,7 +167,7 @@ export function buildColiseumEnvironment(
 
   // Sunlit outdoor sky backdrop, golden aerial depth haze, and matching outdoor PMREM IBL
   scene.background = pbrMaps.sunSkyTexture;
-  scene.fog = new THREE.FogExp2('#E8C99B', 0.0112);
+  scene.fog = new THREE.FogExp2('#E8C99B', 0.0072);
 
   const envTarget = track(buildOutdoorColiseumEnvMap(renderer));
   scene.environment = envTarget.texture;
@@ -881,13 +882,17 @@ export function buildColiseumEnvironment(
   rockInst.receiveShadow = perf.shadowsEnabled;
   group.add(rockInst);
 
-  // 10c. Subtle Volumetric Sun God-Ray Shafts (additive Fresnel-faded, gated by perf.enableGodRays)
+  // 10b. Exterior Eroded Canyon, Reflective River, Waterfall & Soaring Sculpted Fighter Jets
+  const canyonShowcase = createCanyonVisualShowcase(perf);
+  group.add(canyonShowcase.group);
+
+  // 10c. Volumetric Sun God-Ray Shafts piercing canyon dust (additive Fresnel-faded, gated by perf.enableGodRays)
   let godRayUniforms: {uOpacity: {value: number}; uTime: {value: number}} | null = null;
   const godRayGroup = new THREE.Group();
   godRayGroup.name = 'arena_god_rays';
   if (perf.enableGodRays) {
     godRayUniforms = {
-      uOpacity: {value: 0.095},
+      uOpacity: {value: 0.145},
       uTime: {value: 0},
     };
     const godRayMat = track(
@@ -927,12 +932,13 @@ export function buildColiseumEnvironment(
       }),
     );
 
-    const rayGeo = track(new THREE.PlaneGeometry(5.6, 17.5));
+    const rayGeo = track(new THREE.PlaneGeometry(6.8, 22.5));
     const rayConfigs = [
-      {x: 3.4, y: 7.4, z: 1.6, ry: -0.45, rz: 0.34, s: 1.0},
-      {x: -1.8, y: 7.8, z: -2.4, ry: 0.22, rz: 0.36, s: 1.15},
-      {x: 6.2, y: 7.2, z: -3.2, ry: -0.82, rz: 0.32, s: 0.92},
-      {x: -5.4, y: 7.2, z: 3.4, ry: 0.64, rz: 0.33, s: 0.88},
+      {x: 3.4, y: 9.2, z: 1.6, ry: -0.45, rz: 0.34, s: 1.05},
+      {x: -1.8, y: 9.8, z: -2.4, ry: 0.22, rz: 0.36, s: 1.2},
+      {x: 6.2, y: 8.8, z: -3.2, ry: -0.82, rz: 0.32, s: 0.98},
+      {x: -5.4, y: 9.0, z: 3.4, ry: 0.64, rz: 0.33, s: 0.95},
+      {x: 0.8, y: 13.5, z: -12.0, ry: -0.18, rz: 0.35, s: 1.38},
     ];
     rayConfigs.forEach((rc) => {
       const m = new THREE.Mesh(rayGeo, godRayMat);
@@ -1252,9 +1258,11 @@ export function buildColiseumEnvironment(
       southTorchLight.intensity = 2.9 + Math.cos(elapsedSec * 7.6) * 0.45;
     }
 
+    canyonShowcase.update(safeDt, elapsedSec, camera.position);
+
     if (godRayUniforms) {
       godRayUniforms.uTime.value = elapsedSec;
-      const targetOpacity = cameraMode === 'firstPerson' ? 0.0 : 0.095;
+      const targetOpacity = cameraMode === 'firstPerson' ? 0.0 : 0.145;
       godRayUniforms.uOpacity.value = THREE.MathUtils.damp(
         godRayUniforms.uOpacity.value,
         targetOpacity,
@@ -1403,6 +1411,7 @@ export function buildColiseumEnvironment(
     flameInst.dispose();
     innerFlameInst.dispose();
     rockInst.dispose();
+    canyonShowcase.dispose();
     if (sunLight.shadow.map) {
       sunLight.shadow.map.dispose();
     }

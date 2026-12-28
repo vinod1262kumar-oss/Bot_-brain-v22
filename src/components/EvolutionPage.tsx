@@ -10,6 +10,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import {HeroStage3D} from '@/src/components/HeroStage3D';
+import type {AssetManifestResponse, BuiltinHeroAssetStatus} from '@/src/lib/assetManifest';
 import {
   CHARACTER_BY_ID,
   CHARACTER_ROSTER,
@@ -19,6 +20,19 @@ import {
 import {getIdToken} from '@/src/lib/firebase';
 import type {CharactersResponse} from '@/src/lib/types';
 import {cn} from '@/src/lib/utils';
+
+const UNUPLOADED_FALLBACK_IDS = new Set([
+  'duryodhana',
+  'yudhishthira',
+  'indrajit',
+  'sugriva',
+  'angada',
+  'parashurama',
+  'dronacharya',
+  'kumbhakarna',
+  'jatayu',
+  'vibhishana',
+]);
 
 interface EvolutionPageProps {
   initialHeroId?: string;
@@ -34,6 +48,8 @@ export function EvolutionPage({
   onCoinsUpdated,
 }: EvolutionPageProps) {
   const [data, setData] = useState<CharactersResponse | null>(null);
+  const [assetStatusById, setAssetStatusById] = useState<Record<string, BuiltinHeroAssetStatus>>({});
+  const [brokenImgIds, setBrokenImgIds] = useState<Record<string, boolean>>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -48,13 +64,24 @@ export function EvolutionPage({
     setError(null);
     try {
       const token = await getIdToken();
-      const response = await fetch('/api/characters', {
-        headers: {Authorization: `Bearer ${token}`},
-      });
+      const [response, manifestRes] = await Promise.all([
+        fetch('/api/characters', {headers: {Authorization: `Bearer ${token}`}}),
+        fetch('/api/assets/manifest', {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store'}),
+      ]);
       const json = (await response.json().catch(() => ({}))) as CharactersResponse & {error?: string};
       if (!response.ok) {
         setError(json.error || 'Could not load character evolution state.');
         return;
+      }
+      if (manifestRes.ok) {
+        const manifest = (await manifestRes.json().catch(() => null)) as AssetManifestResponse | null;
+        if (manifest && Array.isArray(manifest.builtinHeroes)) {
+          const map: Record<string, BuiltinHeroAssetStatus> = {};
+          for (const row of manifest.builtinHeroes) {
+            map[row.characterId] = row;
+          }
+          setAssetStatusById(map);
+        }
       }
       setData(json);
       onCoinsUpdated(json.coins);
@@ -74,9 +101,29 @@ export function EvolutionPage({
     void loadData();
   }, [loadData]);
 
+  const isHeroComingSoon = useCallback(
+    (heroId: string): boolean => {
+      const status = assetStatusById[heroId];
+      if (status) {
+        const hasImage =
+          status.previewImageStatus === 'ready' ||
+          status.cardImageStatus === 'ready' ||
+          Boolean(status.customImage?.publicUrl);
+        const hasModel =
+          status.modelStatus === 'ready' || Boolean(status.customModel?.modelUrl);
+        return !hasImage && !hasModel;
+      }
+      return UNUPLOADED_FALLBACK_IDS.has(heroId);
+    },
+    [assetStatusById],
+  );
+
   const heroDef = CHARACTER_BY_ID[selectedHeroId] || CHARACTER_ROSTER[0];
   const heroState = data?.heroes.find((h) => h.id === heroDef.id);
   const currentStage: EvolutionStageNumber = heroState?.stage ?? 1;
+  const activeHeroComingSoon = isHeroComingSoon(heroDef.id);
+  const activeHeroAsset = assetStatusById[heroDef.id];
+  const comingSoonCount = CHARACTER_ROSTER.filter((h) => isHeroComingSoon(h.id)).length;
 
   const chooseHero = (heroId: string) => {
     setSelectedHeroId(heroId);
@@ -87,7 +134,13 @@ export function EvolutionPage({
   };
 
   const handleEvolve = async () => {
-    if (!heroState || !heroState.nextEvolution || !heroState.nextEvolution.canEvolve || evolving) {
+    if (
+      activeHeroComingSoon ||
+      !heroState ||
+      !heroState.nextEvolution ||
+      !heroState.nextEvolution.canEvolve ||
+      evolving
+    ) {
       return;
     }
     setError(null);
@@ -210,6 +263,10 @@ export function EvolutionPage({
                   const st = data?.heroes.find((h) => h.id === hero.id);
                   const unlocked = Boolean(st?.unlocked);
                   const active = hero.id === heroDef.id;
+                  const comingSoon = isHeroComingSoon(hero.id);
+                  const imgSrc =
+                    assetStatusById[hero.id]?.customImage?.publicUrl || hero.frontImage;
+                  const hideImg = comingSoon || brokenImgIds[hero.id];
                   return (
                     <button
                       key={hero.id}
@@ -219,17 +276,28 @@ export function EvolutionPage({
                         'flex cursor-pointer items-center gap-3 rounded-xl border p-2.5 text-left transition-colors',
                         active
                           ? 'border-[#F5C451] bg-[#16294F]'
-                          : 'border-slate-700/80 bg-[#0F1D3A] hover:border-[#F5C451]/50',
+                          : comingSoon
+                            ? 'border-dashed border-slate-600/80 bg-[#0A1326] opacity-90 hover:border-slate-400'
+                            : 'border-slate-700/80 bg-[#0F1D3A] hover:border-[#F5C451]/50',
                       )}
                     >
-                      <img
-                        src={hero.frontImage}
-                        alt={hero.name}
-                        className={cn(
-                          'h-12 w-10 shrink-0 rounded-lg border border-[#F5C451]/35 object-cover object-top',
-                          !unlocked && 'opacity-50 grayscale',
-                        )}
-                      />
+                      {hideImg ? (
+                        <div className="flex h-12 w-10 shrink-0 items-center justify-center rounded-lg border border-dashed border-slate-500/70 bg-[#081124] px-0.5 text-center text-[8px] font-extrabold uppercase leading-tight tracking-wide text-slate-300">
+                          Coming Soon
+                        </div>
+                      ) : (
+                        <img
+                          src={imgSrc}
+                          alt={hero.name}
+                          onError={() =>
+                            setBrokenImgIds((prev) => ({...prev, [hero.id]: true}))
+                          }
+                          className={cn(
+                            'h-12 w-10 shrink-0 rounded-lg border border-[#F5C451]/35 object-cover object-top',
+                            !unlocked && 'opacity-50 grayscale',
+                          )}
+                        />
+                      )}
                       <div className="min-w-0 flex-1">
                         <p className="truncate font-display text-sm font-bold text-white">
                           {hero.name}
@@ -237,12 +305,18 @@ export function EvolutionPage({
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] font-bold">
                           <span className={RARITY_STYLE[hero.rarity].text}>{hero.rarity}</span>
                           <span className="text-slate-500">·</span>
-                          <span className={unlocked ? 'text-emerald-300' : 'text-amber-200'}>
-                            {unlocked ? `Stage ${st?.stage ?? 1}/3` : 'Locked'}
-                          </span>
+                          {comingSoon ? (
+                            <span className="rounded border border-slate-500/70 bg-[#081124] px-1.5 py-0.5 text-[9px] font-extrabold uppercase tracking-wider text-amber-200">
+                              Coming Soon
+                            </span>
+                          ) : (
+                            <span className={unlocked ? 'text-emerald-300' : 'text-amber-200'}>
+                              {unlocked ? `Stage ${st?.stage ?? 1}/3` : 'Locked'}
+                            </span>
+                          )}
                         </div>
                       </div>
-                      {!unlocked ? (
+                      {comingSoon || !unlocked ? (
                         <Lock className="h-4 w-4 shrink-0 text-amber-200/80" aria-hidden="true" />
                       ) : st?.nextEvolution?.canEvolve ? (
                         <Sparkles className="h-4 w-4 shrink-0 text-[#F5C451]" aria-hidden="true" />
@@ -252,8 +326,10 @@ export function EvolutionPage({
                 })}
               </div>
               <div className="rounded-xl border border-dashed border-slate-600/80 bg-[#0A1326] px-3 py-2.5 text-[11px] leading-relaxed text-slate-300">
-                <strong className="text-slate-100">10 Additional Slots · COMING SOON:</strong>{' '}
-                New heroes are arriving in a future update and cannot be evolved yet.
+                <strong className="text-slate-100">
+                  {comingSoonCount} Characters · COMING SOON:
+                </strong>{' '}
+                Characters without uploaded artwork or 3D models are marked Coming Soon and cannot be evolved until uploaded.
               </div>
             </div>
 
@@ -315,7 +391,35 @@ export function EvolutionPage({
                   </div>
                 </div>
 
-                <HeroStage3D hero={heroDef} stage={previewStage} />
+                {activeHeroComingSoon ? (
+                  <div className="mb-4 flex min-h-[300px] flex-col items-center justify-center rounded-2xl border border-dashed border-[#F5C451]/45 bg-[#081124] px-6 py-12 text-center">
+                    <div className="flex h-14 w-14 items-center justify-center rounded-full border border-[#F5C451]/60 bg-[#0F1D3A] text-[#F5C451]">
+                      <Lock className="h-6 w-6" aria-hidden="true" />
+                    </div>
+                    <span className="mt-4 rounded-lg border border-[#F5C451]/60 bg-[#0F1D3A] px-3 py-1 text-xs font-extrabold uppercase tracking-[0.2em] text-[#F5C451]">
+                      Coming Soon
+                    </span>
+                    <h3 className="mt-3 font-display text-xl font-bold text-white">
+                      {heroDef.name} is not uploaded yet
+                    </h3>
+                    <p className="mt-1.5 max-w-md text-xs leading-relaxed text-slate-300">
+                      This character&apos;s 3D model and portrait artwork have not been uploaded yet, so evolution is currently disabled.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onOpenCollection}
+                      className="mt-5 cursor-pointer rounded-xl border border-[#F5C451]/60 bg-[#0F1D3A] px-4 py-2 text-xs font-bold text-[#F5C451] hover:bg-[#16294F]"
+                    >
+                      Open Character Collection &amp; Assets
+                    </button>
+                  </div>
+                ) : (
+                  <HeroStage3D
+                    hero={heroDef}
+                    stage={previewStage}
+                    previewImageOverride={activeHeroAsset?.customImage?.publicUrl || null}
+                  />
+                )}
 
                 {/* Visual Changes Card for Previewed Stage */}
                 <div className="mt-4 rounded-xl border border-[#F5C451]/25 bg-[#081124]/85 p-3.5">
@@ -334,7 +438,25 @@ export function EvolutionPage({
 
                 {/* Evolution Requirements & Action Button */}
                 <div className="mt-4 rounded-xl border border-[#F5C451]/35 bg-[#081124]/90 p-4">
-                  {!heroState?.unlocked ? (
+                  {activeHeroComingSoon ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <p className="text-sm font-bold uppercase tracking-wider text-[#F5C451]">
+                          Coming Soon
+                        </p>
+                        <p className="mt-0.5 text-xs text-slate-300">
+                          Evolution for {heroDef.name} will unlock once this character&apos;s model and artwork are uploaded.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled
+                        className="cursor-not-allowed rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-bold text-slate-400"
+                      >
+                        Coming Soon
+                      </button>
+                    </div>
+                  ) : !heroState?.unlocked ? (
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
                         <p className="text-sm font-bold text-amber-200">

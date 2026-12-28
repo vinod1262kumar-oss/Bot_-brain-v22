@@ -187,8 +187,15 @@ export function MaterialsPage({
     event.target.value = '';
     if (!file) return;
 
+    await runMaterialUpload(file);
+  };
+
+  const [lastFailedFile, setLastFailedFile] = useState<File | null>(null);
+
+  const runMaterialUpload = async (file: File) => {
     setError(null);
     setSuccessMsg(null);
+    setLastFailedFile(null);
 
     const validationError = validateClientFile(file);
     if (validationError) {
@@ -273,6 +280,7 @@ export function MaterialsPage({
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Upload failed.';
       setError(msg);
+      setLastFailedFile(file);
       showToast({
         key: 'material-upload-error',
         variant: 'error',
@@ -460,7 +468,22 @@ export function MaterialsPage({
         ) : null}
       </RetroCard>
 
-      {error ? <ErrorBanner message={error} onDismiss={() => setError(null)} /> : null}
+      {error ? (
+        <div className="space-y-2">
+          <ErrorBanner message={error} onDismiss={() => {setError(null); setLastFailedFile(null);}} />
+          {lastFailedFile ? (
+            <RetroButton
+              variant="secondary"
+              size="sm"
+              disabled={uploading}
+              onClick={() => void runMaterialUpload(lastFailedFile)}
+            >
+              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+              Retry upload ({lastFailedFile.name})
+            </RetroButton>
+          ) : null}
+        </div>
+      ) : null}
       {successMsg ? (
         <div className="rounded-xl border-[1.5px] border-[#166534] bg-[#DCF4E3] px-4 py-3 text-sm font-bold text-[#14532D]">
           {successMsg}
@@ -599,6 +622,11 @@ export function MaterialsPage({
                 <img
                   src={previewUrl}
                   alt={previewMaterial.fileName}
+                  onError={() =>
+                    setPreviewError(
+                      `The browser could not decode "${previewMaterial.fileName}". The image may be corrupted or incomplete — please re-upload it.`,
+                    )
+                  }
                   className="mx-auto max-h-[65vh] rounded-xl border-[1.5px] border-[#1E1D1B] bg-white object-contain"
                 />
               ) : previewUrl && previewMaterial.mimeType === 'application/pdf' ? (

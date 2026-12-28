@@ -8,9 +8,16 @@ import {
   Shield,
   Sparkles,
   Star,
+  Upload,
 } from 'lucide-react';
+import {AssetManagerModal} from '@/src/components/AssetManagerModal';
 import {FutureSlotArt} from '@/src/components/FutureSlotArt';
 import {HeroStage3D} from '@/src/components/HeroStage3D';
+import type {AssetManifestEntry, AssetManifestResponse} from '@/src/lib/assetManifest';
+import {
+  clearCustomHeroAssetOverride,
+  setCustomHeroAssetOverride,
+} from '@/src/lib/arena3d/glbLoader';
 import {
   CHARACTER_BY_ID,
   CHARACTER_ROSTER,
@@ -40,29 +47,61 @@ export function CharactersPage({
   const [selecting, setSelecting] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [rarityFilter, setRarityFilter] = useState<'All' | 'Rare' | 'Epic' | 'Legendary'>('All');
+  const [assetManagerOpen, setAssetManagerOpen] = useState(false);
+  const [assetReloadVersion, setAssetReloadVersion] = useState(0);
+  const [customImageByHero, setCustomImageByHero] = useState<Record<string, string>>({});
+  const [brokenCardIds, setBrokenCardIds] = useState<Record<string, boolean>>({});
+
+  const applyManifestOverrides = useCallback((manifest: AssetManifestResponse) => {
+    const imgMap: Record<string, string> = {};
+    for (const heroRow of manifest.builtinHeroes) {
+      if (heroRow.customModel?.modelUrl) {
+        setCustomHeroAssetOverride(heroRow.characterId, {
+          modelUrl: heroRow.customModel.modelUrl,
+          format: heroRow.customModel.format === 'gltf' ? 'gltf' : 'glb',
+          originalFileName: heroRow.customModel.originalFileName,
+        });
+      } else {
+        clearCustomHeroAssetOverride(heroRow.characterId);
+      }
+      if (heroRow.customImage?.publicUrl) {
+        imgMap[heroRow.characterId] = heroRow.customImage.publicUrl;
+      }
+    }
+    setCustomImageByHero(imgMap);
+    setBrokenCardIds({});
+    setAssetReloadVersion((v) => v + 1);
+  }, []);
 
   const loadCharacters = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
       const token = await getIdToken();
-      const response = await fetch('/api/characters', {
-        headers: {Authorization: `Bearer ${token}`},
-      });
-      const json = (await response.json().catch(() => ({}))) as CharactersResponse & {error?: string};
-      if (!response.ok) {
+      const [charRes, manifestRes] = await Promise.all([
+        fetch('/api/characters', {headers: {Authorization: `Bearer ${token}`}}),
+        fetch('/api/assets/manifest', {headers: {Authorization: `Bearer ${token}`}, cache: 'no-store'}),
+      ]);
+      const json = (await charRes.json().catch(() => ({}))) as CharactersResponse & {error?: string};
+      if (!charRes.ok) {
         setError(json.error || 'Could not load your character collection right now.');
         return;
       }
       setData(json);
       setActiveHeroId((prev) => (CHARACTER_BY_ID[prev] ? prev : json.selectedHeroId));
       onCharacterSelected(json.selectedHeroId, json.coins);
+      if (manifestRes.ok) {
+        const manifestJson = (await manifestRes.json().catch(() => null)) as AssetManifestResponse | null;
+        if (manifestJson && Array.isArray(manifestJson.builtinHeroes)) {
+          applyManifestOverrides(manifestJson);
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load characters.');
     } finally {
       setLoading(false);
     }
-  }, [onCharacterSelected]);
+  }, [applyManifestOverrides, onCharacterSelected]);
 
   useEffect(() => {
     void loadCharacters();
@@ -161,21 +200,31 @@ export function CharactersPage({
               10 playable legends preserved from your approved reference design (strictly 200 HP each, with Shri Ram Ji and Shri Krishna Ji as rare advanced-level unlocks) plus 10 additional upcoming character slots arriving in a future update.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => onOpenEvolution(activeHeroDef.id)}
-            className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-[#F5C451] bg-gradient-to-r from-[#D99A1E] to-[#F5C451] px-4 py-2.5 text-xs font-extrabold text-[#081124] hover:brightness-105"
-          >
-            <Sparkles className="h-4 w-4" aria-hidden="true" />
-            Open Character Evolution
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setAssetManagerOpen(true)}
+              className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-sky-400/70 bg-[#0F1D3A] px-3.5 py-2.5 text-xs font-bold text-sky-200 hover:bg-[#16294F]"
+            >
+              <Upload className="h-4 w-4" aria-hidden="true" />
+              3D & Image Assets
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenEvolution(activeHeroDef.id)}
+              className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-[#F5C451] bg-gradient-to-r from-[#D99A1E] to-[#F5C451] px-4 py-2.5 text-xs font-extrabold text-[#081124] hover:brightness-105"
+            >
+              <Sparkles className="h-4 w-4" aria-hidden="true" />
+              Open Character Evolution
+            </button>
+          </div>
         </div>
 
         {/* Honest Shared 3D Character Model Notice */}
         <div className="flex items-start gap-2.5 rounded-xl border border-amber-400/35 bg-[#0F1D3A] px-4 py-3 text-xs leading-relaxed text-slate-200">
           <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#F5C451]" aria-hidden="true" />
           <p>
-            <strong className="text-[#F5C451]">Shared 3D Hero Architecture:</strong> Every hero renders with the exact same articulated Three.js 3D skeletal model across Character Collection, Evolution, Selection, Battle Intro, Fight Arena gameplay, and Victory/Defeat (constructed directly from procedural Three.js geometry and hero textures rather than downloaded external <code className="text-amber-200">.glb</code> files). Drag to inspect full 360° angles and preview battle poses below.
+            <strong className="text-[#F5C451]">Shared 3D Hero Pipeline:</strong> Every hero uses the same Three.js 3D viewer across Character Collection, Evolution, and Fight Arena. Verified server <code className="text-amber-200">.glb</code> assets (and any custom <code className="text-amber-200">.glb/.gltf</code> models you upload via <strong className="text-sky-200">3D &amp; Image Assets</strong>) load directly from validated server storage with real error reporting if a file is missing.
           </p>
         </div>
 
@@ -242,14 +291,26 @@ export function CharactersPage({
                       )}
                     >
                       <div className="relative aspect-[2/3] w-full overflow-hidden bg-[#081124]">
-                        <img
-                          src={hero.cardImage}
-                          alt={`${hero.name} (${hero.rarity}, 200 HP)`}
-                          className={cn(
-                            'h-full w-full object-cover object-top transition-transform duration-300 group-hover:scale-[1.03]',
-                            !unlocked && 'opacity-55 saturate-50',
-                          )}
-                        />
+                        {brokenCardIds[hero.id] ? (
+                          <div className="flex h-full w-full flex-col items-center justify-center p-2 text-center text-[10px] text-rose-200">
+                            <span className="font-bold">Image missing on server</span>
+                            <code className="mt-1 break-all text-[9px] text-rose-300/90">
+                              {customImageByHero[hero.id] || hero.cardImage}
+                            </code>
+                          </div>
+                        ) : (
+                          <img
+                            src={customImageByHero[hero.id] || hero.cardImage}
+                            alt={`${hero.name} (${hero.rarity}, 200 HP)`}
+                            onError={() =>
+                              setBrokenCardIds((prev) => ({...prev, [hero.id]: true}))
+                            }
+                            className={cn(
+                              'h-full w-full object-cover object-top transition-transform duration-300 group-hover:scale-[1.03]',
+                              !unlocked && 'opacity-55 saturate-50',
+                            )}
+                          />
+                        )}
                         {!unlocked ? (
                           <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#081124]/55">
                             <div className="flex h-9 w-9 items-center justify-center rounded-full border border-[#F5C451]/70 bg-[#081124]/90 text-[#F5C451]">
@@ -337,6 +398,8 @@ export function CharactersPage({
                 <HeroStage3D
                   hero={activeHeroDef}
                   stage={(activeHeroState?.stage ?? 1) as 1 | 2 | 3}
+                  reloadVersion={assetReloadVersion}
+                  previewImageOverride={customImageByHero[activeHeroDef.id] || null}
                 />
 
                 <p className="mt-4 text-xs leading-relaxed text-slate-200">
@@ -518,6 +581,24 @@ export function CharactersPage({
           </div>
         </section>
       </main>
+
+      <AssetManagerModal
+        open={assetManagerOpen}
+        initialHeroId={activeHeroDef.id}
+        onClose={() => setAssetManagerOpen(false)}
+        onManifestUpdated={applyManifestOverrides}
+        onPreviewHeroModel={(heroId: string, entry?: AssetManifestEntry) => {
+          if (entry?.modelUrl) {
+            setCustomHeroAssetOverride(heroId, {
+              modelUrl: entry.modelUrl,
+              format: entry.format === 'gltf' ? 'gltf' : 'glb',
+              originalFileName: entry.originalFileName,
+            });
+          }
+          setActiveHeroId(heroId);
+          setAssetReloadVersion((v) => v + 1);
+        }}
+      />
     </div>
   );
 }
