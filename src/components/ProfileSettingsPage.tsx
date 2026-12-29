@@ -1,4 +1,4 @@
-import React, {useState} from 'react';
+import React, {useEffect, useState} from 'react';
 import {addDoc, collection, doc, serverTimestamp, updateDoc} from 'firebase/firestore';
 import {Cookie, ShieldCheck} from 'lucide-react';
 import {
@@ -52,6 +52,26 @@ export function ProfileSettingsPage({
   const [error, setError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+
+  const hasUnsavedChanges =
+    displayName.trim() !== profile.displayName.trim() ||
+    ageInput.trim() !== String(profile.age) ||
+    classLevel !== profile.classLevel ||
+    learningStyle !== profile.learningStyle ||
+    JSON.stringify([...preferredSubjects].sort()) !==
+      JSON.stringify([...profile.preferredSubjects].sort());
+
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [hasUnsavedChanges]);
 
   const toggleSubject = (subject: string) => {
     setPreferredSubjects((prev) => {

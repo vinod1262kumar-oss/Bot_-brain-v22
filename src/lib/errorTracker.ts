@@ -87,11 +87,28 @@ export function shouldReportError(fingerprint: string, nowMs = Date.now()): bool
   return true;
 }
 
+export function isIgnoredBenignRuntimeError(error: unknown): boolean {
+  const msg =
+    typeof error === 'string'
+      ? error
+      : error instanceof Error
+        ? `${error.name}: ${error.message}\n${error.stack || ''}`
+        : String(error ?? '');
+  if (/WebSocket closed without opened\.?/i.test(msg)) {
+    return true;
+  }
+  if (/failed to connect to websocket/i.test(msg) && /@vite\/client|vite-hmr/i.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
 export function reportClientError(
   error: unknown,
   context: {source?: string; severity?: ErrorSeverity; route?: string} = {},
 ): void {
   if (typeof window === 'undefined' || typeof fetch !== 'function') return;
+  if (isIgnoredBenignRuntimeError(error)) return;
   const payload = buildSanitizedErrorPayload(error, context);
   const fingerprint = `${payload.source}:${payload.name}:${payload.message.slice(0, 120)}`;
   if (!shouldReportError(fingerprint)) return;
@@ -116,11 +133,20 @@ export function installGlobalErrorHandlers(): void {
 
   window.addEventListener('error', (event) => {
     const target = event.error || event.message || 'Unhandled window error';
+    if (isIgnoredBenignRuntimeError(target)) {
+      event.preventDefault();
+      return;
+    }
     reportClientError(target, {source: 'window.onerror', severity: 'error'});
   });
 
   window.addEventListener('unhandledrejection', (event) => {
-    reportClientError(event.reason || 'Unhandled promise rejection', {
+    const reason = event.reason || 'Unhandled promise rejection';
+    if (isIgnoredBenignRuntimeError(reason)) {
+      event.preventDefault();
+      return;
+    }
+    reportClientError(reason, {
       source: 'window.unhandledrejection',
       severity: 'error',
     });

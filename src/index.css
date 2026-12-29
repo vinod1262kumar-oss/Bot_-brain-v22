@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
   --font-display: "Fredoka", "Nunito", ui-rounded, system-ui, sans-serif;
@@ -87,6 +88,43 @@
 
 .dashed-divider-b {
   border-bottom: 1.5px dashed #c8c2b7;
+}
+
+/* Consistent Retro Charcoal & Amber Dark Mode (opted-in via html.dark; light mode remains default) */
+html.dark {
+  --color-ink: #f5efe6;
+  --color-ink-muted: #c2b8aa;
+  --color-canvas: #161412;
+  --color-surface: #211e1a;
+  --color-surface-soft: #2a2621;
+  --color-hairline: #433c34;
+  color-scheme: dark;
+}
+
+html.dark .retro-card {
+  border-color: #4a433a;
+  box-shadow: 0 2px 0 rgba(0, 0, 0, 0.38);
+}
+
+html.dark .retro-card-flat {
+  border-color: #4a433a;
+}
+
+html.dark .retro-btn {
+  border-color: #5c5347;
+  box-shadow: 0 2px 0 rgba(0, 0, 0, 0.5);
+}
+
+html.dark .retro-btn:hover:not(:disabled) {
+  box-shadow: 0 3px 0 rgba(0, 0, 0, 0.55);
+}
+
+html.dark .dashed-divider-r {
+  border-right-color: #3f3830;
+}
+
+html.dark .dashed-divider-b {
+  border-bottom-color: #3f3830;
 }
 
 .tabular-nums {

@@ -73,6 +73,18 @@ import {
   normalizeFeatureFlags,
   type FeatureFlagsMap,
 } from './src/lib/featureFlags.ts';
+import {
+  ConcurrencyLimiter,
+  SlidingWindowRateLimiter,
+  computeWeakEtag,
+  countQuarantinedFiles,
+  quarantineBuffer,
+  respondIfEtagMatches,
+  sameOriginGuardMiddleware,
+  scanUploadedBuffer,
+  securityHeadersMiddleware,
+  structuredRequestLogger,
+} from './server/security.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const APP_ENV = String(process.env.APP_ENV || process.env.NODE_ENV || 'development').trim().toLowerCase();
@@ -1867,6 +1879,8 @@ interface StoredMeta {
   sizeBytes: number;
   storageExt: string;
   subject: string;
+  status?: 'ready' | 'quarantined';
+  scanSha256?: string;
 }
 
 function detectAllowedFile(buffer: Buffer, originalName: string, declaredMime: string): {
@@ -1989,14 +2003,18 @@ function streamFileWithRanges(
   }
 
   const totalSize = stat.size;
+  const etag = `W/"${totalSize.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`;
   res.setHeader('Content-Type', mimeType);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Accept-Ranges', 'bytes');
   res.setHeader('Cache-Control', cacheControl);
-  res.setHeader('ETag', `W/"${totalSize.toString(16)}-${Math.floor(stat.mtimeMs).toString(16)}"`);
   if (downloadName) {
     res.setHeader('Content-Disposition', `inline; filename="${downloadName.replace(/"/g, '')}"`);
   }
+  if (!req.headers.range && respondIfEtagMatches(req, res, etag)) {
+    return;
+  }
+  res.setHeader('ETag', etag);
 
   const rangeHeader = req.headers.range;
   if (rangeHeader && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
@@ -2050,12 +2068,29 @@ function streamFileWithRanges(
 async function startServer() {
   const app = express();
   app.disable('x-powered-by');
-  app.use((_req: Request, res: Response, next: NextFunction) => {
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
-    next();
+  app.set('trust proxy', 1);
+
+  const generalApiLimiter = new SlidingWindowRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 240,
+    keyPrefix: 'api',
   });
+  const aiHeavyLimiter = new SlidingWindowRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 30,
+    keyPrefix: 'ai',
+  });
+  const uploadLimiter = new SlidingWindowRateLimiter({
+    windowMs: 60_000,
+    maxRequests: 20,
+    keyPrefix: 'upload',
+  });
+  const aiConcurrencyLimiter = new ConcurrencyLimiter(8);
+
+  app.use(securityHeadersMiddleware);
+  app.use(structuredRequestLogger);
+  app.use(sameOriginGuardMiddleware);
+  app.use('/api', generalApiLimiter.middleware());
   app.use(express.json({limit: '1mb'}));
 
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -2092,6 +2127,12 @@ async function startServer() {
         storageWritable: storageReady,
         aiConfigured,
         authConfigured: Boolean(firebaseProjectId),
+        rateLimitActive: true,
+        malwareScanActive: true,
+      },
+      operational: {
+        inFlightAi: aiConcurrencyLimiter.inFlight,
+        quarantinedFiles: countQuarantinedFiles(DATA_BASE_DIR),
       },
       uptimeSec: Math.round(process.uptime()),
       memoryRssMb: Math.round(mem.rss / (1024 * 1024)),
@@ -2099,12 +2140,17 @@ async function startServer() {
     });
   });
 
-  app.get('/api/config/flags', (_req: Request, res: Response) => {
-    res.setHeader('Cache-Control', 'public, max-age=30');
-    res.json({
+  app.get('/api/config/flags', (req: Request, res: Response) => {
+    const body = JSON.stringify({
       environment: APP_ENV,
       flags: loadFeatureFlags(),
     });
+    res.setHeader('Cache-Control', 'public, max-age=30');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    if (respondIfEtagMatches(req, res, computeWeakEtag(body))) {
+      return;
+    }
+    res.send(body);
   });
 
   app.post('/api/admin/flags', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -2152,6 +2198,10 @@ async function startServer() {
       route: redactSensitiveText(body.route || '/', 120),
       timestamp: new Date().toISOString(),
     };
+    if (/WebSocket closed without opened\.?/i.test(sanitized.message)) {
+      res.status(204).end();
+      return;
+    }
     console.error('[client-error]', JSON.stringify(sanitized));
     res.status(204).end();
   });
@@ -2271,7 +2321,7 @@ async function startServer() {
   });
 
   // Upload a custom 3D model (.glb or .gltf + companion .bin / PNG / JPEG / WebP textures)
-  app.post('/api/assets/models/upload', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/assets/models/upload', requireAuth, uploadLimiter.middleware(), (req: AuthedRequest, res: Response) => {
     assetModelUpload.array('files', ASSET_LIMITS.maxBundleFiles)(req, res, (multerErr: unknown) => {
       if (multerErr) {
         const msg = multerErr instanceof Error ? multerErr.message : String(multerErr);
@@ -2308,6 +2358,24 @@ async function startServer() {
         }
       }
 
+      // Malware / suspicious payload scan before persisting any uploaded 3D model bundle
+      for (const f of uploadedFiles) {
+        const scan = scanUploadedBuffer(f.buffer, {mimeType: f.mimetype, originalName: f.originalname});
+        if (!scan.clean) {
+          const {quarantineId} = quarantineBuffer(DATA_BASE_DIR, user.uid, f.originalname, f.buffer, scan);
+          console.warn(
+            '[upload-quarantine]',
+            JSON.stringify({quarantineId, threatCode: scan.threatCode, kind: 'model', timestamp: new Date().toISOString()}),
+          );
+          res.status(422).json({
+            error: scan.reason || 'Uploaded model file failed safety screening and was quarantined.',
+            quarantined: true,
+            quarantineId,
+          });
+          return;
+        }
+      }
+
       const result = storeUploadedModelBundle({
         ownerId: user.uid,
         characterId,
@@ -2335,7 +2403,7 @@ async function startServer() {
   });
 
   // Upload a custom PNG / JPEG / WebP character portrait or texture image
-  app.post('/api/assets/images/upload', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/assets/images/upload', requireAuth, uploadLimiter.middleware(), (req: AuthedRequest, res: Response) => {
     assetImageUpload.single('file')(req, res, (multerErr: unknown) => {
       if (multerErr) {
         const msg = multerErr instanceof Error ? multerErr.message : String(multerErr);
@@ -2362,6 +2430,21 @@ async function startServer() {
       const file = req.file;
       if (!file) {
         res.status(400).json({error: 'No image file received. Choose a PNG, JPEG, or WebP file.'});
+        return;
+      }
+
+      const imageScan = scanUploadedBuffer(file.buffer, {mimeType: file.mimetype, originalName: file.originalname});
+      if (!imageScan.clean) {
+        const {quarantineId} = quarantineBuffer(DATA_BASE_DIR, user.uid, file.originalname, file.buffer, imageScan);
+        console.warn(
+          '[upload-quarantine]',
+          JSON.stringify({quarantineId, threatCode: imageScan.threatCode, kind: 'image', timestamp: new Date().toISOString()}),
+        );
+        res.status(422).json({
+          error: imageScan.reason || 'Uploaded image failed safety screening and was quarantined.',
+          quarantined: true,
+          quarantineId,
+        });
         return;
       }
 
@@ -2442,7 +2525,7 @@ async function startServer() {
   });
 
   // Upload a private study document for the authenticated student
-  app.post('/api/materials/upload', requireAuth, (req: AuthedRequest, res: Response) => {
+  app.post('/api/materials/upload', requireAuth, uploadLimiter.middleware(), (req: AuthedRequest, res: Response) => {
     upload.single('file')(req, res, (multerErr: unknown) => {
       if (multerErr) {
         const message =
@@ -2483,6 +2566,31 @@ async function startServer() {
       const materialId = `mat_${crypto.randomBytes(12).toString('hex')}`;
       const safeName = sanitizeFileName(file.originalname);
 
+      const scan = scanUploadedBuffer(file.buffer, {
+        mimeType: detected.mimeType,
+        ext: detected.ext,
+        originalName: file.originalname,
+      });
+      if (!scan.clean) {
+        const {quarantineId} = quarantineBuffer(DATA_BASE_DIR, user.uid, file.originalname, file.buffer, scan);
+        console.warn(
+          '[upload-quarantine]',
+          JSON.stringify({
+            quarantineId,
+            threatCode: scan.threatCode,
+            kind: 'material',
+            ext: detected.ext,
+            timestamp: new Date().toISOString(),
+          }),
+        );
+        res.status(422).json({
+          error: scan.reason || 'Uploaded document failed safety screening and was quarantined.',
+          status: 'quarantined',
+          quarantineId,
+        });
+        return;
+      }
+
       try {
         const {userDir, metaPath, dataPath} = getMaterialPaths(user.uid, materialId, detected.ext);
         fs.mkdirSync(userDir, {recursive: true});
@@ -2496,6 +2604,8 @@ async function startServer() {
           sizeBytes: writtenBytes,
           storageExt: detected.ext,
           subject,
+          status: 'ready',
+          scanSha256: scan.sha256,
         };
         atomicWriteFile(metaPath, JSON.stringify(meta, null, 2));
 
@@ -2541,6 +2651,10 @@ async function startServer() {
         res.status(403).json({error: 'You do not have access to this material.'});
         return;
       }
+      if (meta.status === 'quarantined') {
+        res.status(403).json({error: 'This file is quarantined and cannot be opened.'});
+        return;
+      }
       const {dataPath} = getMaterialPaths(user.uid, materialId, meta.storageExt);
       if (!fs.existsSync(dataPath)) {
         res.status(404).json({
@@ -2583,7 +2697,12 @@ async function startServer() {
   });
 
   // Adaptive AI Tutor powered by Gemini server-side (supports optional owner-private study material)
-  app.post('/api/tutor/chat', requireAuth, async (req: AuthedRequest, res: Response) => {
+  app.post(
+    '/api/tutor/chat',
+    requireAuth,
+    aiHeavyLimiter.middleware(),
+    aiConcurrencyLimiter.middleware(),
+    async (req: AuthedRequest, res: Response) => {
     const user = req.authedUser;
     if (!user) {
       res.status(401).json({error: 'Sign in required.'});
@@ -2983,7 +3102,12 @@ async function startServer() {
   });
 
   // Generate a Practice Quiz or Daily Learning Challenge (answers stored strictly server-side!)
-  app.post('/api/quiz/generate', requireAuth, async (req: AuthedRequest, res: Response) => {
+  app.post(
+    '/api/quiz/generate',
+    requireAuth,
+    aiHeavyLimiter.middleware(),
+    aiConcurrencyLimiter.middleware(),
+    async (req: AuthedRequest, res: Response) => {
     const user = req.authedUser;
     if (!user) {
       res.status(401).json({error: 'Sign in required.'});
@@ -3302,7 +3426,12 @@ async function startServer() {
 
   // Visual Explorer: generates an interactive concept diagram + "How it works" + "Why it's interesting"
   // using free-tier gemini-helium (does NOT call paid Nano Banana image generation models).
-  app.post('/api/visuals/explore', requireAuth, async (req: AuthedRequest, res: Response) => {
+  app.post(
+    '/api/visuals/explore',
+    requireAuth,
+    aiHeavyLimiter.middleware(),
+    aiConcurrencyLimiter.middleware(),
+    async (req: AuthedRequest, res: Response) => {
     const user = req.authedUser;
     if (!user) {
       res.status(401).json({error: 'Sign in required.'});
@@ -6020,7 +6149,7 @@ async function startServer() {
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: {middlewareMode: true},
+      server: {middlewareMode: true, hmr: false, ws: false},
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -6153,11 +6282,34 @@ async function startServer() {
     isFutureSlot: (heroId) => FUTURE_SLOT_ID_PATTERN.test(heroId),
   });
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
+  const server = httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(
       `Bot_ brain server listening on http://localhost:${PORT} (WS PvP /ws/arena ready · online=${pvpServer.getOnlineCount()})`,
     );
   });
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[shutdown] Received ${signal}, draining active connections...`);
+    const forceTimer = setTimeout(() => {
+      console.error('[shutdown] Force exiting after grace timeout.');
+      process.exit(1);
+    }, 10_000);
+    forceTimer.unref();
+    server.close((err) => {
+      clearTimeout(forceTimer);
+      if (err) {
+        console.error('[shutdown] Error closing HTTP server:', err.message);
+        process.exit(1);
+      }
+      console.log('[shutdown] Clean shutdown complete.');
+      process.exit(0);
+    });
+  };
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

@@ -31,15 +31,26 @@ import {
   LogOut,
   Menu,
   MessageSquare,
+  Moon,
   Settings,
   Shield,
   ShoppingBag,
   Sparkles,
+  Sun,
   Swords,
   Target,
   Trophy,
+  WifiOff,
   X,
 } from 'lucide-react';
+import {NotificationInbox} from '@/src/components/NotificationInbox';
+import {
+  appendNotification,
+  loadNotifications,
+  saveNotifications,
+  type InboxNotification,
+} from '@/src/lib/notifications';
+import {applyTheme, getSavedTheme, type ThemeMode} from '@/src/lib/theme';
 import {LoginScreen, OnboardingFlow, type OnboardingPayload} from '@/src/components/AuthOnboarding';
 import {CookieConsent} from '@/src/components/CookieConsentBanner';
 import {ErrorBoundary} from '@/src/components/ErrorBoundary';
@@ -299,35 +310,112 @@ function BotBrainApp() {
   // Fight Arena automatic fullscreen + landscape orientation tracking
   const [arenaOrientationLocked, setArenaOrientationLocked] = useState(false);
   const [featureFlags, setFeatureFlags] = useState<FeatureFlagsMap>(DEFAULT_FEATURE_FLAGS);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => getSavedTheme());
+  const [notifications, setNotifications] = useState<InboxNotification[]>(() => loadNotifications());
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
   const {showToast} = useToast();
   const activeRouteRef = useRef<AppRoute>('dashboard');
   const arenaOwnedFullscreenRef = useRef(false);
 
   useEffect(() => {
-    let active = true;
-    void fetchFeatureFlags().then((flags) => {
-      if (active) setFeatureFlags(flags);
+    applyTheme(themeMode);
+  }, [themeMode]);
+
+  const pushNotification = useCallback(
+    (input: Omit<InboxNotification, 'id' | 'read' | 'createdAt'>) => {
+      setNotifications((prev) => appendNotification(prev, input));
+    },
+    [],
+  );
+
+  const handleToggleTheme = useCallback(() => {
+    setThemeMode((prev) => {
+      const next: ThemeMode = prev === 'light' ? 'dark' : 'light';
+      showToast({
+        key: 'theme-mode',
+        variant: 'info',
+        title: next === 'dark' ? 'Dark mode enabled' : 'Light mode enabled',
+        durationMs: 2200,
+      });
+      return next;
     });
+  }, [showToast]);
+
+  const handleMarkAllRead = useCallback(() => {
+    setNotifications((prev) => {
+      const next = prev.map((item) => ({...item, read: true}));
+      saveNotifications(next);
+      return next;
+    });
+  }, []);
+
+  const handleDismissNotification = useCallback((id: string) => {
+    setNotifications((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      saveNotifications(next);
+      return next;
+    });
+  }, []);
+
+  const handleClearAllNotifications = useCallback(() => {
+    setNotifications((prev) => {
+      if (prev.length === 0) return prev;
+      const snapshot = prev;
+      saveNotifications([]);
+      showToast({
+        key: 'clear-notifications',
+        variant: 'info',
+        title: 'Notifications cleared',
+        actionLabel: 'Undo',
+        onAction: () => {
+          setNotifications(snapshot);
+          saveNotifications(snapshot);
+        },
+      });
+      return [];
+    });
+  }, [showToast]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchFeatureFlags()
+      .then((flags) => {
+        if (!controller.signal.aborted) setFeatureFlags(flags);
+      });
     return () => {
-      active = false;
+      controller.abort();
     };
   }, []);
 
   useEffect(() => {
     const handleOffline = () => {
+      setIsOnline(false);
       showToast({
         key: 'network-offline',
         variant: 'warning',
         title: 'You are offline',
         description: 'Changes will sync once your connection returns.',
       });
+      pushNotification({
+        title: 'Offline mode active',
+        body: 'Showing your cached learning workspace until connectivity returns.',
+        category: 'system',
+      });
     };
     const handleOnline = () => {
+      setIsOnline(true);
       showToast({
         key: 'network-online',
         variant: 'success',
         title: 'Back online',
         description: 'Your connection has been restored.',
+      });
+      pushNotification({
+        title: 'Connection restored',
+        body: 'Your workspace is back online and ready to sync.',
+        category: 'system',
       });
     };
     window.addEventListener('offline', handleOffline);
@@ -336,7 +424,7 @@ function BotBrainApp() {
       window.removeEventListener('offline', handleOffline);
       window.removeEventListener('online', handleOnline);
     };
-  }, [showToast]);
+  }, [showToast, pushNotification]);
   const arenaLockedOrientationRef = useRef(false);
   const arenaFullscreenAttemptRef = useRef(0);
 
@@ -1627,10 +1715,10 @@ function BotBrainApp() {
   }
 
   return (
-    <div className="min-h-screen bg-[#ECEAE5] p-0 sm:p-4 lg:p-6">
-      <div className="mx-auto flex min-h-screen max-w-[1440px] overflow-hidden bg-white sm:min-h-[calc(100vh-2rem)] sm:rounded-[24px] sm:border-[1.5px] sm:border-[#1E1D1B] sm:shadow-[0_6px_0_rgba(30,29,27,0.08)] lg:min-h-[calc(100vh-3rem)]">
+    <div className="min-h-screen bg-[#ECEAE5] p-0 transition-colors dark:bg-[#161412] sm:p-4 lg:p-6">
+      <div className="mx-auto flex min-h-screen max-w-[1440px] overflow-hidden bg-white transition-colors dark:bg-[#211E1A] sm:min-h-[calc(100vh-2rem)] sm:rounded-[24px] sm:border-[1.5px] sm:border-[#1E1D1B] sm:shadow-[0_6px_0_rgba(30,29,27,0.08)] dark:sm:border-[#4A433A] lg:min-h-[calc(100vh-3rem)]">
         {/* Desktop Sidebar */}
-        <aside className="hidden w-64 shrink-0 bg-white lg:block dashed-divider-r">
+        <aside className="hidden w-64 shrink-0 bg-white dark:bg-[#211E1A] lg:block dashed-divider-r">
           {renderSidebarContent()}
         </aside>
 
@@ -1644,14 +1732,14 @@ function BotBrainApp() {
             onClick={() => setMobileMenuOpen(false)}
           >
             <div
-              className="relative h-full w-72 max-w-[85vw] overflow-y-auto border-r-[1.5px] border-[#1E1D1B] bg-white"
+              className="relative h-full w-72 max-w-[85vw] overflow-y-auto border-r-[1.5px] border-[#1E1D1B] bg-white dark:border-[#4A433A] dark:bg-[#211E1A]"
               onClick={(e) => e.stopPropagation()}
             >
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(false)}
                 aria-label="Close navigation menu"
-                className="absolute top-3 right-3 flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl text-[#5C5851] hover:bg-[#FAF8F4]"
+                className="absolute top-3 right-3 flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl text-[#5C5851] hover:bg-[#FAF8F4] dark:text-[#C2B8AA] dark:hover:bg-[#2F2A24]"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -1663,40 +1751,70 @@ function BotBrainApp() {
         {/* Main Workspace */}
         <div className="flex min-w-0 flex-1 flex-col">
           {/* Top Header */}
-          <header className="flex h-16 shrink-0 items-center justify-between gap-4 border-b-[1.5px] border-dashed border-[#C8C2B7] bg-white px-4 sm:px-6">
+          <header className="flex h-16 shrink-0 items-center justify-between gap-4 border-b-[1.5px] border-dashed border-[#C8C2B7] bg-white px-4 dark:border-[#3F3830] dark:bg-[#211E1A] sm:px-6">
             <div className="flex items-center gap-3">
               <button
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
                 aria-label="Open navigation menu"
-                className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-xl border-[1.5px] border-[#1E1D1B] bg-[#FAF8F4] text-[#1E1D1B] lg:hidden"
+                className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-xl border-[1.5px] border-[#1E1D1B] bg-[#FAF8F4] text-[#1E1D1B] dark:border-[#4A433A] dark:bg-[#2A2622] dark:text-[#F5EFE6] lg:hidden"
               >
                 <Menu className="h-5 w-5" />
               </button>
               <div className="lg:hidden">
                 <BotBrainLogo compact className="h-8 max-w-[120px]" />
               </div>
-              <h1 className="hidden font-display text-xl font-bold text-[#1E1D1B] sm:block">
+              <h1 className="hidden font-display text-xl font-bold text-[#1E1D1B] dark:text-[#F5EFE6] sm:block">
                 {ROUTE_TITLES[activeRoute]}
               </h1>
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleToggleTheme}
+                aria-label={themeMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                title={themeMode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                className="flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl border-[1.5px] border-[#1E1D1B] bg-[#FAF8F4] text-[#1E1D1B] transition-colors hover:bg-[#FCECC2] dark:border-[#4A433A] dark:bg-[#2A2622] dark:text-[#FBBF24] dark:hover:bg-[#3A332B]"
+              >
+                {themeMode === 'dark' ? (
+                  <Sun className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <Moon className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+              <NotificationInbox
+                items={notifications}
+                onMarkAllRead={handleMarkAllRead}
+                onDismiss={handleDismissNotification}
+                onClearAll={handleClearAllNotifications}
+              />
               <button
                 type="button"
                 onClick={() => navigate('profile')}
-                className="flex cursor-pointer items-center gap-2 rounded-xl border-[1.5px] border-[#1E1D1B] bg-[#FCECC2] px-3 py-1.5 text-xs font-extrabold text-[#1E1D1B] transition-colors hover:bg-[#FFE194] whitespace-nowrap"
+                className="flex cursor-pointer items-center gap-2 rounded-xl border-[1.5px] border-[#1E1D1B] bg-[#FCECC2] px-3 py-1.5 text-xs font-extrabold text-[#1E1D1B] transition-colors hover:bg-[#FFE194] whitespace-nowrap dark:border-[#B45309] dark:bg-[#3B2C13] dark:text-[#FDE68A] dark:hover:bg-[#4A3616]"
               >
                 <span className="tabular-nums">
                   Lv.{xpSummary.levelInfo.level}/{xpSummary.levelInfo.maxLevel ?? 20}
                 </span>
-                <span aria-hidden="true" className="text-[#8E887E]">·</span>
+                <span aria-hidden="true" className="text-[#8E887E] dark:text-[#C8B289]">·</span>
                 <span className="tabular-nums">{xpSummary.totalXp.toLocaleString()} XP</span>
-                <span aria-hidden="true" className="hidden text-[#8E887E] sm:inline">·</span>
+                <span aria-hidden="true" className="hidden text-[#8E887E] sm:inline dark:text-[#C8B289]">·</span>
                 <span className="hidden max-w-[120px] truncate sm:inline">{profile.displayName}</span>
               </button>
             </div>
           </header>
+
+          {!isOnline ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center justify-center gap-2 border-b-[1.5px] border-[#92400E] bg-[#FCECC2] px-4 py-1.5 text-xs font-extrabold text-[#78350F] dark:border-[#B45309] dark:bg-[#3A280E] dark:text-[#FDE68A]"
+            >
+              <WifiOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>Offline mode — viewing cached study data until your connection returns.</span>
+            </div>
+          ) : null}
 
           {/* Active Page Body */}
           <main className="flex-1 overflow-y-auto p-4 sm:p-6">
